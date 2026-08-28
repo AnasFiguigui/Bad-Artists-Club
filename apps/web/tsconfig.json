@@ -10,7 +10,7 @@
     "module": "ESNext",
     "skipLibCheck": true,
     "jsxImportSource": "react",
-    "jsx": "preserve",
+    "jsx": "react-jsx",
     "resolveJsonModule": true,
     "moduleResolution": "bundler",
     "noEmit": true,
@@ -36,7 +36,8 @@
     "app",
     "components",
     "lib",
-    ".next/types/**/*.ts"
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"
