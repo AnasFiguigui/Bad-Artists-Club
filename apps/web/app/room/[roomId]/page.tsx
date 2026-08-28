@@ -4,9 +4,76 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import { initSocket, waitForSocketConnection } from '@/lib/socket'
 import { gameStore } from '@/lib/store'
-import { Room } from '@/lib/types'
+import { Room, Player } from '@/lib/types'
 import LiquidEther from '@/components/LiquidEther'
 import { BackgroundDoodles } from '@/components/BackgroundDoodles'
+
+const MAX_PLAYERS = 20
+
+function PlayerList({ players, socketId, isHost, onKick }: Readonly<{
+  players: Player[]
+  socketId?: string
+  isHost: boolean
+  onKick: (player: Player) => void
+}>) {
+  // Keys derive from the slot number (a stable value), not the map index
+  const emptySlots = Array.from({ length: Math.max(0, MAX_PLAYERS - players.length) }, (_, i) => players.length + i)
+  return (
+    <div className="space-y-2.5">
+      {players.map((player) => (
+        <div
+          key={player.id}
+          className="bg-white/8 hover:bg-white/12 border border-white/15 p-3.5 rounded-lg flex items-center justify-between transition-all duration-200 group"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-sm font-bold text-white/80">
+              {player.username.charAt(0).toUpperCase()}
+            </div>
+            <div>
+              <span className="text-white font-semibold text-sm block">
+                {player.username}
+                {player.id === socketId && <span className="text-xs text-blue-300 font-medium ml-1.5">(you)</span>}
+              </span>
+              {player.isHost && <span className="text-[10px] text-yellow-400/80 font-bold">👑 Host</span>}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className={`text-xs font-bold px-2 py-1 rounded-full transition-colors ${
+              player.ready
+                ? 'bg-green-500/20 text-green-400 border border-green-500/30'
+                : 'bg-white/5 text-gray-400 border border-white/10'
+            }`}>
+              {player.ready ? '✓ Ready' : 'Waiting'}
+            </span>
+            {isHost && player.id !== socketId && (
+              <button
+                type="button"
+                onClick={() => onKick(player)}
+                title={`Kick ${player.username}`}
+                className="p-1 rounded text-red-400/60 hover:text-red-300 hover:bg-red-500/20 transition-colors opacity-0 group-hover:opacity-100"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+      {emptySlots.map((slot) => (
+        <div
+          key={`empty-${slot}`}
+          className="border border-dashed border-white/10 p-3.5 rounded-lg flex items-center gap-2.5"
+        >
+          <div className="w-8 h-8 rounded-full bg-white/5 border border-dashed border-white/10 flex items-center justify-center text-xs text-white/15">
+            ?
+          </div>
+          <span className="text-white/15 text-sm italic">Empty slot</span>
+        </div>
+      ))}
+    </div>
+  )
+}
 
 function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settings: { theme?: string; rounds?: number; drawTime?: number; hintsEnabled?: boolean }) => void }>) {
   const [pendingTheme, setPendingTheme] = useState(room.theme)
@@ -48,6 +115,7 @@ function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settin
             { value: 'custom', label: 'Custom' },
           ].map((t) => (
             <button
+              type="button"
               key={t.value}
               onClick={() => setPendingTheme(t.value as Room['theme'])}
               className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
@@ -66,6 +134,7 @@ function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settin
         <div className="flex gap-2">
           {[3, 5, 8, 10].map((r) => (
             <button
+              type="button"
               key={r}
               onClick={() => setPendingRounds(r)}
               className={`flex-1 px-3 py-1.5 rounded-lg text-sm font-bold transition-all ${
@@ -84,6 +153,7 @@ function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settin
         <div className="flex flex-wrap gap-2">
           {[60, 90, 120, 150, 180, 240].map((t) => (
             <button
+              type="button"
               key={t}
               onClick={() => setPendingDrawTime(t)}
               className={`px-3 py-1.5 rounded-lg text-sm font-bold transition-all ${
@@ -114,6 +184,7 @@ function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settin
         <p className="text-white/40 text-[10px] mt-1 ml-12">Reveal letters gradually during each round</p>
       </div>
       <button
+        type="button"
         onClick={handleApply}
         disabled={!hasChanges}
         className="w-full bg-gradient-to-r from-purple-500/30 to-purple-600/30 hover:from-purple-500/40 hover:to-purple-600/40 border border-purple-400/50 text-purple-100 hover:text-purple-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all duration-200 shadow-lg hover:shadow-purple-500/25 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -133,7 +204,7 @@ export default function RoomPage() {
 
   const [room, setRoom] = useState<Room | null>(null)
   const [loading, setLoading] = useState(true)
-  const [socket, setSocket] = useState<any>(null)
+  const [socket, setSocket] = useState<ReturnType<typeof initSocket> | null>(null)
   const [roomIdCopied, setRoomIdCopied] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
 
@@ -264,7 +335,7 @@ export default function RoomPage() {
 
   const handleReady = () => {
     if (!socket) return
-    socket.emit('ready', { roomId }, (response: any) => {
+    socket.emit('ready', { roomId }, (response: { success: boolean; error?: string }) => {
       console.log('[Room] Ready response:', response)
     })
   }
@@ -299,7 +370,7 @@ export default function RoomPage() {
 
   const handleEnterFreeDraw = () => {
     if (!socket) return
-    socket.emit('enter-free-draw', { roomId }, (response: any) => {
+    socket.emit('enter-free-draw', { roomId }, (response: { success: boolean; error?: string }) => {
       if (!response.success) {
         alert(response.error || 'Failed to enter free draw')
       }
@@ -307,7 +378,7 @@ export default function RoomPage() {
   }
 
   // Auto-ready when becoming host
-  const isHostNow = Boolean(room && socket && room.host === socket.id)
+  const isHostNow = Boolean(socket && room?.host === socket.id)
   useEffect(() => {
     if (isHostNow && socket && room) {
       const me = room.players.find((p) => p.id === socket.id)
@@ -337,66 +408,15 @@ export default function RoomPage() {
   const allReady = room.players.every((p) => p.ready)
   const themeLabels: Record<string, string> = { lol: 'League of Legends', 'elden-ring': 'Elden Ring', dbd: 'Dead by Daylight', 'game-titles': 'Game Titles', anime: 'Anime', custom: 'Custom', crossverse: 'Crossverse' }
 
-  const MAX_PLAYERS = 20
+  const handleKickPlayer = (player: Player) => {
+    if (confirm(`Kick ${player.username}?`)) {
+      socket?.emit('kick-player', { roomId, targetId: player.id }, () => {})
+    }
+  }
 
   // Shared: Player list with placeholders
   const playerListJsx = (
-    <div className="space-y-2.5">
-      {room.players.map((player) => (
-        <div
-          key={player.id}
-          className="bg-white/8 hover:bg-white/12 border border-white/15 p-3.5 rounded-lg flex items-center justify-between transition-all duration-200 group"
-        >
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-sm font-bold text-white/80">
-              {player.username.charAt(0).toUpperCase()}
-            </div>
-            <div>
-              <span className="text-white font-semibold text-sm block">
-                {player.username}
-                {player.id === socket?.id && <span className="text-xs text-blue-300 font-medium ml-1.5">(you)</span>}
-              </span>
-              {player.isHost && <span className="text-[10px] text-yellow-400/80 font-bold">👑 Host</span>}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className={`text-xs font-bold px-2 py-1 rounded-full transition-colors ${
-              player.ready
-                ? 'bg-green-500/20 text-green-400 border border-green-500/30'
-                : 'bg-white/5 text-gray-400 border border-white/10'
-            }`}>
-              {player.ready ? '✓ Ready' : 'Waiting'}
-            </span>
-            {isHost && player.id !== socket?.id && (
-              <button
-                onClick={() => {
-                  if (confirm(`Kick ${player.username}?`)) {
-                    socket?.emit('kick-player', { roomId, targetId: player.id }, () => {})
-                  }
-                }}
-                title={`Kick ${player.username}`}
-                className="p-1 rounded text-red-400/60 hover:text-red-300 hover:bg-red-500/20 transition-colors opacity-0 group-hover:opacity-100"
-              >
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            )}
-          </div>
-        </div>
-      ))}
-      {Array.from({ length: Math.max(0, MAX_PLAYERS - room.players.length) }).map((_, i) => (
-        <div
-          key={`empty-${i}`}
-          className="border border-dashed border-white/10 p-3.5 rounded-lg flex items-center gap-2.5"
-        >
-          <div className="w-8 h-8 rounded-full bg-white/5 border border-dashed border-white/10 flex items-center justify-center text-xs text-white/15">
-            ?
-          </div>
-          <span className="text-white/15 text-sm italic">Empty slot</span>
-        </div>
-      ))}
-    </div>
+    <PlayerList players={room.players} socketId={socket?.id} isHost={isHost} onKick={handleKickPlayer} />
   )
 
   // Shared: Invite card
@@ -409,12 +429,14 @@ export default function RoomPage() {
       </div>
       <div className="space-y-2">
         <button
+          type="button"
           onClick={handleCopyLink}
           className="w-full bg-gradient-to-r from-blue-500/50 to-blue-600/40 hover:from-blue-500/60 hover:to-blue-600/50 border border-blue-400/40 text-blue-100 hover:text-blue-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
         >
           {linkCopied ? '✓ Copied!' : '📋 Copy Invite Link'}
         </button>
         <button
+          type="button"
           onClick={handleCopyRoomId}
           className="w-full bg-gradient-to-r from-cyan-500/25 to-cyan-600/25 hover:from-cyan-500/35 hover:to-cyan-600/45 border border-cyan-400/40 text-cyan-100 hover:text-cyan-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
         >
@@ -464,6 +486,7 @@ export default function RoomPage() {
                   </div>
                   <div className="space-y-2.5 mt-auto">
                     <button
+                      type="button"
                       onClick={handleEnterFreeDraw}
                       className="w-full bg-gradient-to-r from-amber-500/50 to-amber-600/50 hover:from-amber-500/60 hover:to-amber-600/60 border border-amber-400/50 text-amber-100 hover:text-amber-50 px-4 py-3 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
                     >
@@ -471,6 +494,7 @@ export default function RoomPage() {
                     </button>
                     {allReady && room.players.length >= 2 && (
                       <button
+                        type="button"
                         onClick={handleStartGame}
                         className="w-full bg-gradient-to-r from-indigo-500/30 to-indigo-600/30 hover:from-indigo-500/40 hover:to-indigo-600/40 border border-indigo-400/50 text-indigo-100 hover:text-indigo-50 px-4 py-3 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
                       >
@@ -526,6 +550,7 @@ export default function RoomPage() {
                   </div>
                   <div className="space-y-2.5 mt-auto">
                     <button
+                      type="button"
                       onClick={handleReady}
                       className="w-full bg-gradient-to-r from-emerald-500/50 to-emerald-600/50 hover:from-emerald-500/60 hover:to-emerald-600/40 border border-emerald-400/50 text-emerald-100 hover:text-emerald-50 px-4 py-3 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
                     >

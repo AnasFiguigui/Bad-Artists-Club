@@ -216,8 +216,13 @@ io.on('connection', (socket: Socket) => {
     }
     if (!isValidRoomId(data.roomId)) return callback({ success: false, room: null })
     if (!data.username || typeof data.username !== 'string') return callback({ success: false, room: null })
-    const result = gameManager.handleRejoinRoom(socket, data.roomId, data.username)
-    callback({ success: !!result, room: result })
+    try {
+      const result = gameManager.handleRejoinRoom(socket, data.roomId, data.username)
+      callback({ success: !!result, room: result })
+    } catch (error) {
+      console.error('[Rejoin] Error:', error)
+      callback({ success: false, room: null })
+    }
   })
 
   socket.on('restart-game', (data: { roomId: string }, callback) => {

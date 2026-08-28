@@ -122,6 +122,7 @@ export function BrushControls({
       {/* Tools: Brush + Eraser + Fill */}
       <div className="flex items-center gap-1">
         <button
+          type="button"
           onClick={() => handleToolChange('brush')}
           className={`tooltip-shortcut p-1.5 sm:p-2 rounded-lg transition-colors ${
             activeTool === 'brush'
@@ -136,6 +137,7 @@ export function BrushControls({
           </svg>
         </button>
         <button
+          type="button"
           onClick={() => handleToolChange('eraser')}
           className={`tooltip-shortcut p-1.5 sm:p-2 rounded-lg transition-colors ${
             activeTool === 'eraser'
@@ -149,6 +151,7 @@ export function BrushControls({
           </svg>
         </button>
         <button
+          type="button"
           onClick={() => handleToolChange('fill')}
           className={`tooltip-shortcut p-1.5 sm:p-2 rounded-lg transition-colors ${
             activeTool === 'fill'
@@ -189,6 +192,7 @@ export function BrushControls({
       <div className="grid grid-cols-11 gap-0.5">
         {COLORS.map((color) => (
           <button
+            type="button"
             key={color}
             onClick={() => handleColorChange(color)}
             className={`w-4 h-4 sm:w-5 sm:h-5 rounded-sm transition-transform hover:scale-125 ${
@@ -213,6 +217,7 @@ export function BrushControls({
           { size: 30, radius: 11 },
         ] as const).map(({ size, radius }) => (
           <button
+            type="button"
             key={size}
             onClick={() => handleSizeChange(size)}
             title={`Size ${size}`}
@@ -237,6 +242,7 @@ export function BrushControls({
       {/* Actions: Undo, Clear */}
       <div className="flex items-center gap-1">
         <button
+          type="button"
           onClick={onUndo}
           className="tooltip-shortcut p-1.5 sm:p-2 rounded-lg bg-gray-800 text-orange-400 hover:bg-orange-900/50 hover:text-orange-300 transition-colors"
           data-tooltip="Undo (Ctrl+Z)"
@@ -246,6 +252,7 @@ export function BrushControls({
           </svg>
         </button>
         <button
+          type="button"
           onClick={onClear}
           className="tooltip-shortcut p-1.5 sm:p-2 rounded-lg bg-gray-800 text-red-400 hover:bg-red-900/50 hover:text-red-300 transition-colors"
           data-tooltip="Clear (Del)">
@@ -263,6 +270,7 @@ export function BrushControls({
       <div className="flex items-center gap-1">
         {SHAPE_TOOLS.map(({ tool, label, icon }) => (
           <button
+            type="button"
             key={tool}
             onClick={() => handleToolChange(tool)}
             title={label}
@@ -283,6 +291,7 @@ export function BrushControls({
       <div className="flex items-center gap-1">
         {favoriteColors.map((fav, i) => (
           <button
+            type="button"
             key={i}
             onClick={() => fav && handleColorChange(fav)}
             onContextMenu={(e) => { e.preventDefault(); handleSaveFavorite(i) }}

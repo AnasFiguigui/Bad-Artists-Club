@@ -58,12 +58,14 @@ export default function ResultsPage() {
 
           <div className="flex gap-3">
             <button
+              type="button"
               onClick={handlePlayAgain}
               className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded transition"
             >
               Play Again
             </button>
             <button
+              type="button"
               onClick={handleBackHome}
               className="flex-1 bg-gray-700 hover:bg-gray-600 text-white font-bold py-3 rounded transition"
             >

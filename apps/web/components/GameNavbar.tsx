@@ -96,7 +96,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
     <nav className="flex items-center justify-between bg-gray-900/90 border-b px-2 sm:px-4 h-12 sm:h-14 shrink-0" style={{ borderColor: `${themeColor || '#6366f1'}80` }}>
       {/* Left: Logo + Round info */}
       <div className="flex items-center gap-2 sm:gap-4 min-w-0">
-        <button onClick={() => router.push('/')} className="w-10 h-10 sm:w-9 sm:h-9 flex-shrink-0 hover:opacity-80 transition-opacity" title="Home">
+        <button type="button" onClick={() => router.push('/')} className="w-10 h-10 sm:w-9 sm:h-9 flex-shrink-0 hover:opacity-80 transition-opacity" title="Home">
           <img src="/images/logo-bac-txt-white.svg" alt="Bad Artists Club" className="w-full h-full object-contain" />
         </button>
         <div className="bold text-xs hidden md:block font-medium text-white">
@@ -115,6 +115,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
       {/* Right: Invite + Volume */}
       <div className="flex items-center gap-1 sm:gap-2">
         <button
+          type="button"
           onClick={handleCopyLink}
           title="Copy invite link"
           className={`p-2 rounded-lg transition-colors ${
@@ -133,6 +134,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
         </button>
         {isHost && onEditSettings && (
           <button
+            type="button"
             onClick={onEditSettings}
             title="Edit game settings"
             className="p-2 rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white transition-colors"
@@ -145,6 +147,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
         )}
         {onToggleSpectator && (
           <button
+            type="button"
             onClick={onToggleSpectator}
             title={isSpectator ? 'Join as player' : 'Spectate'}
             className={`p-2 rounded-lg transition-colors text-xs font-bold ${
@@ -158,6 +161,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
           </button>
         )}
         <button
+          type="button"
           onClick={onToggleMute}
           title={muted ? 'Unmute' : 'Mute'}
           className="p-2 rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white transition-colors"

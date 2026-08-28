@@ -56,7 +56,12 @@ export class GameManager {
   private readonly roomRerolls: Map<string, number> = new Map()
   // O(1) socket-to-room lookup (avoids iterating all rooms on disconnect)
   private readonly socketToRoom: Map<string, string> = new Map()
+  // Pending removals for disconnected players, keyed `${roomId}|${playerId}`
+  private readonly disconnectGraceTimers: Map<string, NodeJS.Timeout> = new Map()
+  // Rooms that already announced "waiting for players to reconnect"
+  private readonly waitingNoticeRooms: Set<string> = new Set()
   private static readonly MAX_ROOM_DRAWS_PER_SECOND = 120
+  private static readonly DISCONNECT_GRACE_MS = 60_000
 
   constructor(io: Server, roomManager: RoomManager) {
     this.io = io
@@ -68,6 +73,22 @@ export class GameManager {
   private sanitizeRoom(room: Room): Room {
     const { answer, ...safe } = room
     return safe as Room
+  }
+
+  /** Broadcast a system chat message to everyone in the room */
+  private systemMessage(roomId: string, message: string): void {
+    this.io.to(roomId).emit('chat-message', {
+      userId: 'system',
+      username: 'System',
+      message,
+      timestamp: Date.now(),
+      isSystem: true,
+    })
+  }
+
+  /** Players who can actually take a turn right now */
+  private getActivePlayers(room: Room) {
+    return room.players.filter((p) => !p.isSpectator && !p.disconnected)
   }
 
   /** Clean up all game-related state for a room (timers, strokes, tracking Maps) */
@@ -87,6 +108,7 @@ export class GameManager {
     this.playerStreaks.delete(roomId)
     this.revealedHintPositions.delete(roomId)
     this.roomRerolls.delete(roomId)
+    this.waitingNoticeRooms.delete(roomId)
   }
 
   private loadCharacterData(): void {
@@ -267,21 +289,59 @@ export class GameManager {
     const room = this.roomManager.getRoom(roomId)
     if (!room) return null
 
-    const validatedUsername = this.validateUsername(username)
+    let validatedUsername: string
+    try {
+      validatedUsername = this.validateUsername(username)
+    } catch {
+      return null
+    }
 
-    // Check if player is already in the room (shouldn't happen, but guard)
     const existing = room.players.find((p: { id: string }) => p.id === socket.id)
     if (!existing) {
-      console.log(`[Room] Player ${validatedUsername} (${socket.id}) rejoining room ${roomId}`)
-      this.roomManager.addPlayer(roomId, socket.id, validatedUsername)
+      // Reclaim a disconnected seat: same username within the grace period keeps
+      // their score, host status, and drawer role under the new socket ID.
+      const ghost = room.players.find((p) => p.disconnected && p.username === validatedUsername)
+      if (ghost) {
+        const oldId = ghost.id
+        console.log(`[Room] ${validatedUsername} reclaiming seat in ${roomId} (${oldId} -> ${socket.id})`)
+        ghost.id = socket.id
+        ghost.disconnected = false
+        if (room.scores[oldId] !== undefined) {
+          room.scores[socket.id] = room.scores[oldId]
+          delete room.scores[oldId]
+        }
+        if (room.host === oldId) room.host = socket.id
+        if (room.drawer === oldId) room.drawer = socket.id
+        room.correctGuessers = room.correctGuessers.map((id: string) => (id === oldId ? socket.id : id))
+        const streaks = this.playerStreaks.get(roomId)
+        const streak = streaks?.get(oldId)
+        if (streaks && streak !== undefined) {
+          streaks.set(socket.id, streak)
+          streaks.delete(oldId)
+        }
+        const graceKey = `${roomId}|${oldId}`
+        const graceTimer = this.disconnectGraceTimers.get(graceKey)
+        if (graceTimer) {
+          clearTimeout(graceTimer)
+          this.disconnectGraceTimers.delete(graceKey)
+        }
+        this.systemMessage(roomId, `${validatedUsername} reconnected!`)
+      } else {
+        console.log(`[Room] Player ${validatedUsername} (${socket.id}) rejoining room ${roomId}`)
+        try {
+          this.roomManager.addPlayer(roomId, socket.id, validatedUsername)
+        } catch {
+          return null // e.g. room is full
+        }
+      }
     }
 
     socket.join(roomId)
     this.socketToRoom.set(socket.id, roomId)
 
     const updatedRoom = this.roomManager.getRoom(roomId)!
-    // Notify others
-    socket.to(roomId).emit('player-joined', this.sanitizeRoom(updatedRoom))
+    // Notify others (room refresh; player-left doubles as a generic roster update)
+    socket.to(roomId).emit('player-left', this.sanitizeRoom(updatedRoom))
 
     // Return room with canvas strokes so client can replay
     const strokes = this.canvasStrokes.get(roomId) || []
@@ -319,7 +379,7 @@ export class GameManager {
     const room = this.roomManager.getRoom(roomId)
     if (!room) throw new Error('Room not found')
     if (room.host !== socket.id) throw new Error('Only host can start game')
-    if (room.players.length < 2) throw new Error('Need at least 2 players to start')
+    if (this.getActivePlayers(room).length < 2) throw new Error('Need at least 2 connected players to start')
 
     console.log(`[Game] Starting game in room ${roomId}`)
     this.roomManager.updateRoomState(roomId, 'playing')
@@ -350,17 +410,34 @@ export class GameManager {
       console.log(`[Game] startTurn: Room ${roomId} not found`)
       return
     }
+    // Game may have been ended/restarted while this call was queued
+    if (room.state !== 'playing') return
 
-    const activePlayers = room.players.filter((p: { isSpectator?: boolean }) => !p.isSpectator)
+    const activePlayers = this.getActivePlayers(room)
     const playerCount = activePlayers.length
 
     if (playerCount < 2) {
+      // If disconnected players are still within their grace period, hold the
+      // game instead of ending it — they may come right back.
+      const withGhosts = room.players.filter((p) => !p.isSpectator).length
+      if (withGhosts >= 2) {
+        if (!this.waitingNoticeRooms.has(roomId)) {
+          this.waitingNoticeRooms.add(roomId)
+          this.systemMessage(roomId, 'Waiting for players to reconnect...')
+        }
+        setTimeout(() => this.startTurn(roomId), 5000)
+        return
+      }
+      this.waitingNoticeRooms.delete(roomId)
+      console.log(`[Game] Not enough players in ${roomId}, ending game`)
+      this.systemMessage(roomId, 'Not enough players to continue — game over.')
       this.roomManager.updateRoomState(roomId, 'results')
       this.roomManager.syncPlayerScores(roomId)
       const finalRoom = this.roomManager.getRoom(roomId)!
       this.io.to(roomId).emit('game-ended', finalRoom)
       return
     }
+    this.waitingNoticeRooms.delete(roomId)
 
     const totalTurns = room.totalRounds * playerCount
 
@@ -510,7 +587,7 @@ export class GameManager {
     const room = this.roomManager.getRoom(roomId)
     if (!room) return
 
-    const activePlayers = room.players.filter((p: { isSpectator?: boolean }) => !p.isSpectator)
+    const activePlayers = this.getActivePlayers(room)
     const playerCount = activePlayers.length
     const totalTurns = room.totalRounds * playerCount
 
@@ -701,7 +778,7 @@ export class GameManager {
       })
     }
 
-    const nonDrawerPlayers = room.players.filter((p: { id: string; isSpectator?: boolean }) => p.id !== room.drawer && !p.isSpectator)
+    const nonDrawerPlayers = this.getActivePlayers(room).filter((p) => p.id !== room.drawer)
     if (room.correctGuessers.length >= nonDrawerPlayers.length) {
       const timer = this.timers.get(roomId)
       if (timer) clearInterval(timer)
@@ -788,18 +865,76 @@ export class GameManager {
     if (!player) return
     socket.leave(roomId)
     this.roomManager.removePlayer(roomId, socket.id)
+    this.systemMessage(roomId, `${player.username} left the game.`)
     this.cleanupAfterLeave(room, socket.id)
   }
 
   handleDisconnect(socket: Socket): void {
-    this.handleLeaveRoom(socket)
+    const roomId = this.socketToRoom.get(socket.id)
+    if (!roomId) return
+    this.socketToRoom.delete(socket.id)
+
+    const room = this.roomManager.getRoom(roomId)
+    const player = room?.players.find((p: { id: string }) => p.id === socket.id)
+    if (!room || !player) return
+
+    // Don't remove immediately — transient drops (tab throttling, wifi blips,
+    // reconnects) are common. Mark disconnected and give a grace period.
+    player.disconnected = true
+    console.log(`[Room] ${player.username} (${socket.id}) disconnected from ${roomId}, grace period started`)
+
+    this.systemMessage(roomId, `${player.username} lost connection — waiting for them to return...`)
+
+    // Hand host duties to a connected player so the room isn't stuck while they're gone
+    if (room.host === socket.id) {
+      const newHost = room.players.find((p) => !p.disconnected && !p.isSpectator)
+      if (newHost) {
+        room.host = newHost.id
+        player.isHost = false
+        newHost.isHost = true
+        this.io.to(roomId).emit('host-changed', {
+          newHostId: newHost.id,
+          newHostUsername: newHost.username,
+        })
+      }
+    }
+
+    this.io.to(roomId).emit('player-left', this.sanitizeRoom(room))
+
+    // If the drawer dropped mid-turn, end the turn so guessers aren't stuck
+    if (room.state === 'playing' && room.drawer === socket.id) {
+      const timer = this.timers.get(roomId)
+      if (timer) clearInterval(timer)
+      this.timers.delete(roomId)
+      this.roundStartTimes.delete(roomId)
+      const cwTimer = this.customWordTimers.get(roomId)
+      if (cwTimer) {
+        clearInterval(cwTimer)
+        this.customWordTimers.delete(roomId)
+      }
+      this.endTurn(roomId)
+    }
+
+    // After the grace period, remove them for real (unless they reclaimed the seat)
+    const key = `${roomId}|${socket.id}`
+    const graceTimer = setTimeout(() => {
+      this.disconnectGraceTimers.delete(key)
+      const r = this.roomManager.getRoom(roomId)
+      const p = r?.players.find((pp: { id: string }) => pp.id === socket.id)
+      if (!r || !p || !p.disconnected) return
+      console.log(`[Room] ${p.username} (${socket.id}) did not reconnect, removing from ${roomId}`)
+      this.systemMessage(roomId, `${p.username} left the game.`)
+      this.roomManager.removePlayer(roomId, socket.id)
+      this.cleanupAfterLeave(r, socket.id)
+    }, GameManager.DISCONNECT_GRACE_MS)
+    this.disconnectGraceTimers.set(key, graceTimer)
   }
 
   handleRestartGame(socket: Socket, roomId: string): void {
     const room = this.roomManager.getRoom(roomId)
     if (!room) throw new Error('Room not found')
     if (room.host !== socket.id) throw new Error('Only host can restart game')
-    if (room.players.length < 2) throw new Error('Need at least 2 players to start')
+    if (this.getActivePlayers(room).length < 2) throw new Error('Need at least 2 connected players to start')
 
     console.log(`[Game] Restarting game in room ${roomId}`)
 
@@ -1099,6 +1234,7 @@ export class GameManager {
     // If only 1 player left during a game, end the game
     if (updatedRoom.players.length < 2 && updatedRoom.state === 'playing') {
       console.log(`[Game] Only 1 player left in room ${room.id}, ending game`)
+      this.systemMessage(room.id, 'Everyone else left — not enough players to continue. Game over.')
       this.cleanupGameState(room.id)
 
       this.roomManager.updateRoomState(room.id, 'results')
@@ -1162,8 +1298,9 @@ export class GameManager {
     }
 
     // Check if game needs to end (not enough active players)
-    const activePlayers = room.players.filter((p: { isSpectator?: boolean }) => !p.isSpectator)
+    const activePlayers = this.getActivePlayers(room)
     if (activePlayers.length < 2 && room.state === 'playing') {
+      this.systemMessage(roomId, 'Not enough players to continue — game over.')
       this.cleanupGameState(roomId)
       this.roomManager.updateRoomState(roomId, 'results')
       this.roomManager.syncPlayerScores(roomId)

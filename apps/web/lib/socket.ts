@@ -10,7 +10,9 @@ export const initSocket = (url?: string): Socket => {
       reconnection: true,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
-      reconnectionAttempts: 5,
+      // Keep retrying indefinitely — throttled/background tabs can take a while
+      // to come back, and giving up strands the player on a dead page.
+      reconnectionAttempts: Infinity,
     })
     
     socket.on('connect', () => {

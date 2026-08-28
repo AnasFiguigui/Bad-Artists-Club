@@ -16,7 +16,11 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       <head>
         <meta name="theme-color" content="#060010" />
       </head>
-      <body className={`${inter.className} ${caveat.variable}`}>{children}</body>
+      {/* suppressHydrationWarning: browser extensions (e.g. ColorZilla's
+          cz-shortcut-listen) inject attributes on <body> before React hydrates */}
+      <body className={`${inter.className} ${caveat.variable}`} suppressHydrationWarning>
+        {children}
+      </body>
     </html>
   )
 }

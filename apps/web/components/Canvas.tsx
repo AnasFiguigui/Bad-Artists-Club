@@ -143,7 +143,10 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
     // Shape tool refs
     const shapeStartRef = useRef<{ x: number; y: number } | null>(null)
-    const shapeSnapshotRef = useRef<ImageData | null>(null)
+    // Shape previews render on a transparent overlay canvas so they never
+    // touch (or wipe) strokes other players draw on the main canvas mid-drag
+    const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+    const previewCtxRef = useRef<CanvasRenderingContext2D | null>(null)
     // Streaming refs
     const lastEmitIndexRef = useRef(0)
     const lastEmitTimeRef = useRef(0)
@@ -176,6 +179,19 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       context.lineCap = 'round'
       context.lineJoin = 'round'
       contextRef.current = context
+
+      const preview = previewCanvasRef.current
+      if (preview) {
+        preview.width = 1280
+        preview.height = 720
+        previewCtxRef.current = preview.getContext('2d')
+      }
+    }, [])
+
+    const clearPreview = useCallback(() => {
+      const pctx = previewCtxRef.current
+      const pcanvas = previewCanvasRef.current
+      if (pctx && pcanvas) pctx.clearRect(0, 0, pcanvas.width, pcanvas.height)
     }, [])
 
     // Clean up window listeners on unmount
@@ -191,12 +207,14 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
     useEffect(() => {
       if (!isDrawer) {
         isDrawingRef.current = false
+        shapeStartRef.current = null
+        clearPreview()
         const { move, up } = windowHandlersRef.current
         if (move) globalThis.removeEventListener('mousemove', move)
         if (up) globalThis.removeEventListener('mouseup', up)
         windowHandlersRef.current = { move: null, up: null }
       }
-    }, [isDrawer])
+    }, [isDrawer, clearPreview])
 
     const saveSnapshot = useCallback(() => {
       const ctx = contextRef.current
@@ -293,18 +311,14 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
     // Handle partial streaming stroke from remote drawer
     const handlePartialStroke = useCallback((ctx: CanvasRenderingContext2D, stroke: DrawStroke) => {
+      // Shape tools stream no partials (only the final shape is emitted);
+      // rendering a preview here would corrupt the shared canvas — skip.
+      if (SHAPE_TOOLS.has(stroke.tool)) return
       if (!remoteStreamActiveRef.current.has(stroke.userId)) {
         saveSnapshot()
         remoteStreamActiveRef.current.add(stroke.userId)
       }
-      if (SHAPE_TOOLS.has(stroke.tool) && stroke.points.length >= 2) {
-        if (canvasRef.current && shapeSnapshotRef.current) {
-          ctx.putImageData(shapeSnapshotRef.current, 0, 0)
-        }
-        drawShapeOnCtx(ctx, stroke.tool, stroke.points[0], stroke.points.at(-1)!, stroke.color, stroke.size)
-      } else {
-        renderSegment(ctx, stroke)
-      }
+      renderSegment(ctx, stroke)
     }, [saveSnapshot, renderSegment])
 
     // Draw a stroke on the canvas (used for remote strokes and replay)
@@ -440,6 +454,25 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       }
     }
 
+    // Draw one local stroke segment statelessly. The 2D context is shared with
+    // remote stroke rendering, so never keep a path open across events —
+    // otherwise a remote stroke arriving mid-draw resets the current path and
+    // our next lineTo draws a line from the other player's cursor to ours.
+    const drawLocalSegment = (from: { x: number; y: number }, to: { x: number; y: number }) => {
+      const ctx = contextRef.current
+      if (!ctx) return
+      ctx.save()
+      ctx.strokeStyle = currentToolRef.current === 'eraser' ? '#FFFFFF' : currentColorRef.current
+      ctx.lineWidth = currentSizeRef.current
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.beginPath()
+      ctx.moveTo(from.x, from.y)
+      ctx.lineTo(to.x, to.y)
+      ctx.stroke()
+      ctx.restore()
+    }
+
     // Emit a partial stroke (streaming) with throttling
     const emitPartial = () => {
       const start = Math.max(0, lastEmitIndexRef.current - 1) // overlap one point for seamless connection
@@ -491,30 +524,28 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
         return
       }
 
-      // Shape tools: click-drag-stretch
+      // Shape tools: click-drag-stretch (preview on the overlay canvas)
       if (SHAPE_TOOLS.has(currentToolRef.current)) {
-        saveSnapshot()
         isDrawingRef.current = true
         shapeStartRef.current = { x, y }
-        const canvas = canvasRef.current!
-        shapeSnapshotRef.current = contextRef.current.getImageData(0, 0, canvas.width, canvas.height)
 
         const handleShapeMove = (ev: MouseEvent) => {
-          if (!isDrawingRef.current || !contextRef.current || !shapeStartRef.current || !shapeSnapshotRef.current) return
+          if (!isDrawingRef.current || !shapeStartRef.current) return
+          const pctx = previewCtxRef.current
+          const pcanvas = previewCanvasRef.current
+          if (!pctx || !pcanvas) return
           const coords = getScaledCoordsFromNative(ev)
-          // Restore snapshot and draw preview
-          contextRef.current.putImageData(shapeSnapshotRef.current, 0, 0)
-          drawShapeOnCtx(contextRef.current, currentToolRef.current, shapeStartRef.current, coords, currentColorRef.current, currentSizeRef.current)
-
-
+          pctx.clearRect(0, 0, pcanvas.width, pcanvas.height)
+          drawShapeOnCtx(pctx, currentToolRef.current, shapeStartRef.current, coords, currentColorRef.current, currentSizeRef.current)
         }
 
         const handleShapeUp = (ev: MouseEvent) => {
-          if (!isDrawingRef.current || !shapeStartRef.current || !shapeSnapshotRef.current) return
+          if (!isDrawingRef.current || !shapeStartRef.current) return
           isDrawingRef.current = false
           const coords = getScaledCoordsFromNative(ev)
-          // Restore and draw final shape
-          contextRef.current!.putImageData(shapeSnapshotRef.current, 0, 0)
+          clearPreview()
+          // Snapshot at commit time so undo keeps remote strokes drawn mid-drag
+          saveSnapshot()
           drawShapeOnCtx(contextRef.current!, currentToolRef.current, shapeStartRef.current, coords, currentColorRef.current, currentSizeRef.current)
 
           // Emit complete
@@ -528,7 +559,6 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
           })
 
           shapeStartRef.current = null
-          shapeSnapshotRef.current = null
           globalThis.removeEventListener('mousemove', handleShapeMove)
           globalThis.removeEventListener('mouseup', handleShapeUp)
           windowHandlersRef.current = { move: null, up: null }
@@ -546,22 +576,13 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       lastEmitIndexRef.current = 0
       lastEmitTimeRef.current = 0
 
-      contextRef.current.strokeStyle =
-        currentToolRef.current === 'eraser' ? '#FFFFFF' : currentColorRef.current
-      contextRef.current.lineWidth = currentSizeRef.current
-      contextRef.current.beginPath()
-      contextRef.current.moveTo(x, y)
-
       // Attach window-level listeners so drawing continues outside canvas
       const handleMove = (ev: MouseEvent) => {
         if (!isDrawingRef.current || !contextRef.current) return
         const coords = getScaledCoordsFromNative(ev)
 
-        contextRef.current.lineTo(coords.x, coords.y)
-        contextRef.current.stroke()
-        // Optimization: restart sub-path to avoid O(n²) re-stroking
-        contextRef.current.beginPath()
-        contextRef.current.moveTo(coords.x, coords.y)
+        const prev = pointsRef.current.at(-1)
+        if (prev) drawLocalSegment(prev, coords)
         pointsRef.current.push(coords)
 
         // Throttled partial emission for real-time sync
@@ -626,11 +647,8 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
       // Shape tools via touch
       if (SHAPE_TOOLS.has(currentToolRef.current)) {
-        saveSnapshot()
         isDrawingRef.current = true
         shapeStartRef.current = { x, y }
-        const canvas = canvasRef.current!
-        shapeSnapshotRef.current = contextRef.current.getImageData(0, 0, canvas.width, canvas.height)
         return
       }
 
@@ -639,12 +657,6 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       pointsRef.current = [{ x, y }]
       lastEmitIndexRef.current = 0
       lastEmitTimeRef.current = 0
-
-      contextRef.current.strokeStyle =
-        currentToolRef.current === 'eraser' ? '#FFFFFF' : currentColorRef.current
-      contextRef.current.lineWidth = currentSizeRef.current
-      contextRef.current.beginPath()
-      contextRef.current.moveTo(x, y)
     }
 
     const drawTouch = (e: React.TouchEvent<HTMLCanvasElement>) => {
@@ -653,17 +665,18 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
       const { x, y } = getTouchCoords(e)
 
-      // Shape preview via touch
-      if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current && shapeSnapshotRef.current) {
-        contextRef.current.putImageData(shapeSnapshotRef.current, 0, 0)
-        drawShapeOnCtx(contextRef.current, currentToolRef.current, shapeStartRef.current, { x, y }, currentColorRef.current, currentSizeRef.current)
+      // Shape preview via touch (on the overlay canvas)
+      if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current) {
+        const pctx = previewCtxRef.current
+        const pcanvas = previewCanvasRef.current
+        if (!pctx || !pcanvas) return
+        pctx.clearRect(0, 0, pcanvas.width, pcanvas.height)
+        drawShapeOnCtx(pctx, currentToolRef.current, shapeStartRef.current, { x, y }, currentColorRef.current, currentSizeRef.current)
         return
       }
 
-      contextRef.current.lineTo(x, y)
-      contextRef.current.stroke()
-      contextRef.current.beginPath()
-      contextRef.current.moveTo(x, y)
+      const prev = pointsRef.current.at(-1)
+      if (prev) drawLocalSegment(prev, { x, y })
       pointsRef.current.push({ x, y })
 
       // Throttled partial emission
@@ -679,9 +692,11 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       isDrawingRef.current = false
 
       // Finalize shape via touch
-      if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current && shapeSnapshotRef.current) {
+      if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current) {
         const { x, y } = getTouchCoords(e)
-        contextRef.current!.putImageData(shapeSnapshotRef.current, 0, 0)
+        clearPreview()
+        // Snapshot at commit time so undo keeps remote strokes drawn mid-drag
+        saveSnapshot()
         drawShapeOnCtx(contextRef.current!, currentToolRef.current, shapeStartRef.current, { x, y }, currentColorRef.current, currentSizeRef.current)
         onDrawRef.current({
           roomId: roomIdRef.current,
@@ -692,7 +707,6 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
           points: [shapeStartRef.current, { x, y }],
         })
         shapeStartRef.current = null
-        shapeSnapshotRef.current = null
         return
       }
 
@@ -713,17 +727,23 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
     }
 
     return (
-      <canvas
-        ref={canvasRef}
-        onMouseDown={startDrawing}
-        onTouchStart={startDrawingTouch}
-        onTouchMove={drawTouch}
-        onTouchEnd={stopDrawingTouch}
-        className={`border-2 border-indigo-500/50 rounded-lg bg-white w-full touch-none ${
-          isDrawer ? '' : 'pointer-events-none'
-        }`}
-        style={{ aspectRatio: '16 / 9' }}
-      />
+      <div className="relative w-full" style={{ aspectRatio: '16 / 9' }}>
+        <canvas
+          ref={canvasRef}
+          onMouseDown={startDrawing}
+          onTouchStart={startDrawingTouch}
+          onTouchMove={drawTouch}
+          onTouchEnd={stopDrawingTouch}
+          className={`border-2 border-indigo-500/50 rounded-lg bg-white w-full h-full touch-none ${
+            isDrawer ? '' : 'pointer-events-none'
+          }`}
+        />
+        {/* Transparent overlay for local shape previews */}
+        <canvas
+          ref={previewCanvasRef}
+          className="absolute inset-0 w-full h-full pointer-events-none"
+        />
+      </div>
     )
   }
 )

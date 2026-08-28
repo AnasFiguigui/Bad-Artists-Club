@@ -104,6 +104,7 @@ function HomeContent() {
                 </div>
 
                 <button
+                  type="button"
                   onClick={handleJoinRoom}
                   disabled={loading}
                   className="w-full bg-gradient-to-r from-blue-500/70 to-blue-600/70 hover:from-blue-500 hover:to-blue-600 border border-blue-400/70 disabled:opacity-50 text-white font-bold font-caveat text-lg py-3 rounded-lg backdrop-blur-sm transition-all hover:shadow-lg active:scale-95"
@@ -132,6 +133,7 @@ function HomeContent() {
                 </div>
 
                 <button
+                  type="button"
                   onClick={handleCreateRoom}
                   disabled={loading}
                   className="w-full bg-gradient-to-r from-purple-500/70 to-indigo-600/70 hover:from-purple-500 hover:to-indigo-600 border border-purple-400/70 disabled:opacity-50 text-white font-bold font-caveat text-lg py-3 rounded-lg backdrop-blur-sm transition-all hover:shadow-lg active:scale-95"
@@ -158,6 +160,7 @@ function HomeContent() {
                     className="flex-1 px-4 py-2 bg-white/10 border border-white/20 rounded-lg text-white placeholder-white focus:outline-none focus:border-blue-300/60 backdrop-blur-sm transition-all text-sm"
                   />
                   <button
+                    type="button"
                     onClick={handleJoinWithId}
                     disabled={loading || !joinRoomId.trim()}
                     className="bg-gradient-to-r from-blue-500/80 to-blue-600/80 hover:from-blue-500 hover:to-blue-600 border border-blue-400/70 disabled:opacity-50 disabled:from-zinc-500/80 disabled:to-zinc-600/80 disabled:border-zinc-500/80 disabled:cursor-not-allowed text-white font-bold px-5 py-2 rounded-lg backdrop-blur-sm transition-all hover:shadow-md disabled:hover:shadow-none text-sm"

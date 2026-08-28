@@ -10,6 +10,7 @@ export interface Player {
   isDrawer?: boolean
   isHost: boolean
   isSpectator?: boolean
+  disconnected?: boolean // socket dropped; kept in room during reconnect grace period
 }
 
 export interface Room {

@@ -114,7 +114,7 @@ export default function LobbyPage() {
     const roomId = gameStore.getState().roomId
     console.log('Start Game clicked - roomId:', roomId, 'socket.id:', socket.id)
     if (roomId) {
-      socket.emit('start-game', { roomId }, (response: any) => {
+      socket.emit('start-game', { roomId }, (response: { success: boolean; error?: string }) => {
         console.log('Start Game response:', response)
         if (!response.success) {
           alert(response.error || 'Failed to start game')
@@ -129,7 +129,7 @@ export default function LobbyPage() {
     const socket = getSocket()
     const roomId = gameStore.getState().roomId
     if (roomId) {
-      socket.emit('enter-free-draw', { roomId }, (response: any) => {
+      socket.emit('enter-free-draw', { roomId }, (response: { success: boolean; error?: string }) => {
         if (!response.success) {
           alert(response.error || 'Failed to enter game')
         }
@@ -199,6 +199,7 @@ export default function LobbyPage() {
                     const tc = THEME_CONFIGS[t.key]
                     return (
                       <button
+                        type="button"
                         key={t.key}
                         onClick={() => handleUpdateConfig({ theme: t.key })}
                         className={`rounded-lg overflow-hidden transition-all duration-200 border group ${
@@ -231,6 +232,7 @@ export default function LobbyPage() {
                 <div className="flex gap-2">
                   {ROUND_OPTIONS.map((r) => (
                     <button
+                      type="button"
                       key={r}
                       onClick={() => handleUpdateConfig({ rounds: r })}
                       className={`flex-1 py-2 rounded-lg text-sm font-bold transition-all duration-200 border ${
@@ -251,6 +253,7 @@ export default function LobbyPage() {
                 <div className="grid grid-cols-3 gap-2">
                   {DRAW_TIME_OPTIONS.map((t) => (
                     <button
+                      type="button"
                       key={t}
                       onClick={() => handleUpdateConfig({ drawTime: t })}
                       className={`py-2 rounded-lg text-sm font-bold transition-all duration-200 border ${
@@ -334,6 +337,7 @@ export default function LobbyPage() {
             {/* Action buttons */}
             <div className="space-y-2.5 mt-auto">
               <button
+                type="button"
                 onClick={handleEnterFreeDraw}
                 className="w-full bg-gradient-to-r from-amber-500/50 to-amber-600/50 hover:from-amber-500/60 hover:to-amber-600/60 border border-amber-400/50 text-amber-100 hover:text-amber-50 px-4 py-3 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
               >
@@ -342,6 +346,7 @@ export default function LobbyPage() {
 
               {allReady && room.players.length >= 2 && (
                 <button
+                  type="button"
                   onClick={handleStartGame}
                   className="w-full bg-gradient-to-r from-indigo-500/30 to-indigo-600/30 hover:from-indigo-500/40 hover:to-indigo-600/40 border border-indigo-400/50 text-indigo-100 hover:text-indigo-50 px-4 py-3 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
                 >
@@ -368,6 +373,7 @@ export default function LobbyPage() {
 
             <div className="space-y-2">
               <button
+                type="button"
                 onClick={handleCopyLink}
                 className="w-full bg-gradient-to-r from-blue-500/50 to-blue-600/40 hover:from-blue-500/60 hover:to-blue-600/50 border border-blue-400/40 text-blue-100 hover:text-blue-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
               >
@@ -375,6 +381,7 @@ export default function LobbyPage() {
               </button>
               
               <button
+                type="button"
                 onClick={() => {
                   navigator.clipboard.writeText(room.id)
                   setCopied(true)

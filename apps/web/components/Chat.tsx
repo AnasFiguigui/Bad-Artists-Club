@@ -115,6 +115,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(function Chat({ isDrawer, 
               onBlur={(e) => e.currentTarget.style.borderColor = ''}
             />
             <button
+              type="button"
               onClick={handleSend}
               className="text-white px-3 py-1.5 rounded text-sm font-medium transition-colors hover:brightness-110"
               style={{ backgroundColor: themeColor || '#4f46e5' }}

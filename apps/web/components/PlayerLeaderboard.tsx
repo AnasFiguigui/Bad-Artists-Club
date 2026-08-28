@@ -69,7 +69,7 @@ export function PlayerLeaderboard({
               key={player.id}
               className={`flex items-center gap-2 px-3 py-2 border-b border-gray-800/50 last:border-0 ${
                 isDrawing ? 'bg-orange-900/20' : ''
-              }`}
+              } ${player.disconnected ? 'opacity-40' : ''}`}
               style={isMe ? { backgroundColor: `${themeColor || '#4f46e5'}30` } : undefined}
             >
               <span className="text-gray-500 text-xs font-bold w-5 text-right">
@@ -80,6 +80,9 @@ export function PlayerLeaderboard({
                   <span className="text-sm font-medium truncate" style={isMe ? { color: themeColor || '#818cf8' } : { color: '#ffffff' }}>
                     {medal}{player.username}
                   </span>
+                  {player.disconnected && (
+                    <span className="text-[10px] text-gray-500 font-bold" title="Lost connection">⚡ offline</span>
+                  )}
                   {player.isHost && (
                     <span className="text-[10px] text-yellow-400 font-bold">[Host]</span>
                   )}
@@ -96,6 +99,7 @@ export function PlayerLeaderboard({
               </span>
               {isHost && !isMe && onKick && (
                 <button
+                  type="button"
                   onClick={() => onKick(player.id)}
                   title={`Kick ${player.username}`}
                   className="text-red-400 hover:text-red-300 p-0.5 opacity-50 hover:opacity-100 transition-opacity"
@@ -130,6 +134,7 @@ export function PlayerLeaderboard({
                   </div>
                   {isHost && !isMe && onKick && (
                     <button
+                      type="button"
                       onClick={() => onKick(player.id)}
                       title={`Kick ${player.username}`}
                       className="text-red-400 hover:text-red-300 p-0.5 opacity-50 hover:opacity-100 transition-opacity"
