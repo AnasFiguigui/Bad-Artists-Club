@@ -321,11 +321,17 @@ function applyGameState(sock: Sock, ctx: GameSocketCtx, response: { success: boo
   ctx.clearLoadTimeout()
 }
 
-async function requestInitialState(sock: Sock, ctx: GameSocketCtx): Promise<void> {
+async function requestInitialState(sock: Sock, ctx: GameSocketCtx, username: string): Promise<void> {
   try {
     await waitForSocketConnection(sock)
     sock.emit('request-game-state', { roomId: ctx.roomId }, (response: { success: boolean; room: GameRoom | null }) => {
-      applyGameState(sock, ctx, response)
+      if (response.success && response.room) {
+        applyGameState(sock, ctx, response)
+      } else {
+        // This socket isn't in the room (e.g. after a page refresh) — rejoin.
+        // The server's reconnect grace lets us reclaim our seat, score intact.
+        handleReconnect(sock, ctx, username)
+      }
     })
   } catch (err) {
     console.error('[Game] Failed to request game state:', err)
@@ -347,6 +353,8 @@ function handleReconnect(sock: Sock, ctx: GameSocketCtx, username: string): void
         ctx.canvasRef.current?.clear()
         setTimeout(() => ctx.replayStrokes(canvasStrokes), 100)
       }
+      ctx.load.done = true
+      ctx.clearLoadTimeout()
     } else {
       console.warn('[Game] Failed to rejoin room, redirecting to home')
       alert('Connection to the room was lost and it no longer exists.')
@@ -509,6 +517,7 @@ function SettingsModalContent({ room, gameEnded, themeColor, onClose, onApply, o
 export default function GamePage() {
   const router = useRouter()
   const { username, roomId } = gameStore()
+  const hasHydrated = gameStore((s) => s.hasHydrated)
 
   const [room, setRoom] = useState<Room | null>(null)
   const [isDrawer, setIsDrawer] = useState(false)
@@ -615,7 +624,7 @@ export default function GamePage() {
 
   // Handle socket reconnection — rejoin room with new socket ID
   useEffect(() => {
-    if (!username || !roomId) return
+    if (!hasHydrated || !username || !roomId) return
     const sock = initSocket()
     const ctx = makeSocketCtx()
 
@@ -633,9 +642,12 @@ export default function GamePage() {
 
     sock.on('connect', onConnect)
     return () => { sock.off('connect', onConnect) }
-  }, [username, roomId, router, replayStrokes])
+  }, [hasHydrated, username, roomId, router, replayStrokes])
 
   useEffect(() => {
+    // Wait for the persisted session to load before judging it empty — otherwise
+    // a page refresh redirects home before sessionStorage has been read back.
+    if (!hasHydrated) return
     if (!username || !roomId) {
       console.log('[Game] Missing username or roomId, redirecting to home')
       router.push('/')
@@ -659,7 +671,7 @@ export default function GamePage() {
     wireRoundEvents(sock, ctx)
     wireRoomEvents(sock, ctx)
     wireGameFlowEvents(sock, ctx)
-    requestInitialState(sock, ctx)
+    requestInitialState(sock, ctx, username)
 
     return () => {
       clearTimeout(roundTimeout)
@@ -670,7 +682,7 @@ export default function GamePage() {
       }
       for (const evt of GAME_SOCKET_EVENTS) sock.off(evt)
     }
-  }, [username, roomId, router])
+  }, [hasHydrated, username, roomId, router])
 
   const handleDraw = (stroke: DrawStroke) => {
     if (socket) {

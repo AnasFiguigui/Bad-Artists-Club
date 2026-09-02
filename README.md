@@ -1,16 +1,17 @@
 # Bad Artists Club - Multiplayer Drawing Guessing Game
 
-A polished, real-time multiplayer web game where players take turns drawing while others guess. Built with **Next.js 14**, **Node.js**, **Socket.IO**, and **TailwindCSS**. Features smooth animations, sound effects, spectator mode, and server-authoritative game logic.
+A polished, real-time multiplayer web game where players take turns drawing while others guess. Built with **Next.js 16**, **Node.js**, **Socket.IO**, and **TailwindCSS**. Features smooth animations, sound effects, spectator mode, and server-authoritative game logic.
 
 ## ✨ Features
 
 ### Core Gameplay
 - 🎨 **Real-time multiplayer drawing** with vector-based stroke synchronization
-- 🎮 **Three curated theme packs**: 150 League of Legends champions, 30 Elden Ring bosses, 30 Dead by Daylight killers
-- 🎯 **Custom word mode**: Drawer can choose their own word if available
-- 📊 **Balanced scoring**: 500 base, -1pt/sec time decay, -40pts per revealed hint letter (50 minimum)
+- 🎮 **Seven theme packs**: League of Legends, Elden Ring, Dead by Daylight, Game Titles, Anime, Crossverse (all packs mixed), and Custom words
+- 🎯 **Custom word mode**: Drawer chooses their own word (45s to pick)
+- 📊 **Balanced scoring**: 200 base, -2pts/sec time decay, -10pts per revealed hint letter (50 minimum), plus a position bonus for the fastest guessers
 - 🎭 **Spectator mode**: Watch matches without affecting gameplay
-- 🔄 **Reroll cooldown**: One reroll per 20 seconds (drawer only)
+- 🔄 **Reroll budget**: Per-turn rerolls for the drawer (2 in Crossverse, 1 elsewhere, none in Custom), locked 20s into the round
+- 🔌 **Reconnect grace**: A dropped player keeps their seat, score, and role for 60s while they reconnect
 
 ### Rich UI/UX
 - 🎯 **Dynamic hint reveals**: Initially masked with underscores, progressively reveal random letters after 30s (max 50% of word)
@@ -55,23 +56,19 @@ A polished, real-time multiplayer web game where players take turns drawing whil
 
 ## 🏆 Scoring System
 
-- **Guesser**: `max(500 - secondsElapsed - (revealedLetters × 40), 50)`
-  - At 5s (0 hints): ~495 pts (speed bonus!)
-  - At 30s (0 hints): ~470 pts (guessed before any reveals)
-  - At 45s (1 hint): ~415 pts (one letter revealed, -40)
-  - At 60s (2 hints): ~360 pts
-  - At 90s (3 hints): ~290 pts
-  - At 150s (5 hints): ~150 pts
-  - Floor: 50 pts
-- **Drawer**: 70% of guesser's points
-- **Key design**: Guessing before hints start (first 30s) is highly rewarded. Each revealed letter costs 40 points, creating pressure to guess early.
+- **Guesser**: `max(200 - secondsElapsed × 2 - revealedLetters × 10, 50) + positionBonus`
+  - Position bonus: +25 for 1st correct guess, +15 for 2nd, +5 for 3rd
+  - At 0s: 200 pts (+bonus), at 30s: 140 pts, at 60s: 80 pts, floor: 50 pts
+  - Each revealed hint letter costs 10 points
+- **Drawer**: 15% of each guesser's points, modulated ±10% per 👍/👎 reaction on the drawing
+- **Key design**: Guessing before hints start (first 30s) is highly rewarded, and racing to guess first pays extra.
 - **Streaks**: Consecutive correct guesses unlock flame icon and special sound
 
 ## 📦 Tech Stack
 
 ### Frontend
-- **Next.js 14** (App Router, static optimization)
-- **React 18** (Hooks, error boundaries)
+- **Next.js 16** (App Router, Turbopack)
+- **React 19** (Hooks, error boundaries)
 - **TypeScript** (Type-safe components)
 - **TailwindCSS** (Utility-first CSS)
 - **Zustand** (Lightweight state management)
@@ -191,7 +188,7 @@ NEXT_PUBLIC_API_URL=http://localhost:3001
    - Drawer: Use brush tools, no guessing
    - Guessers: Type guesses in chat
    - Spectators: Watch without affecting game
-5. **Win**: First correct guess gets full points; drawer gets 70%
+5. **Win**: Faster correct guesses earn more points; the drawer earns 15% of each
 6. **Repeat** until all rounds complete
 
 ## 🛠️ Canvas Tools
@@ -265,7 +262,7 @@ NEXT_PUBLIC_API_URL=http://localhost:3001
 ### Adjust Scoring
 Edit formula in `server/src/socket/gameManager.ts` (handleCorrectGuess method):
 ```typescript
-const points = Math.max(500 - elapsedSeconds - (revealedCount * 40), 50)
+const points = Math.max(200 - (elapsedSeconds * 2) - (revealedCount * 10), 50) + positionBonus
 ```
 
 ### Change Colors/Theme
@@ -341,6 +338,6 @@ See additional docs:
 
 ---
 
-**Last Updated**: March 2026  
+**Last Updated**: September 2026  
 **Version**: 1.0+  
 **Status**: Production-ready for small servers, scaling in progress

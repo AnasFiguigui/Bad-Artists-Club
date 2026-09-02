@@ -308,7 +308,7 @@ io.on('connection', (socket: Socket) => {
     }
   })
 
-  socket.on('update-settings', (data: { roomId: string; settings: { theme?: string; rounds?: number; drawTime?: number; maxPlayers?: number } }, callback) => {
+  socket.on('update-settings', (data: { roomId: string; settings: { theme?: string; rounds?: number; drawTime?: number; maxPlayers?: number; hintsEnabled?: boolean } }, callback) => {
     if (typeof callback !== 'function') return
     if (!rateLimit(socket.id, 'update-settings', 5, 5000)) {
       return callback({ success: false, error: 'Too many requests' })

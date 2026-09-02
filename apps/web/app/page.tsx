@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, Suspense } from 'react'
+import { useState, useEffect, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { gameStore } from '@/lib/store'
 import LiquidEther from '@/components/LiquidEther'
@@ -21,6 +21,12 @@ function HomeContent() {
   // Get store methods
   const storeSetUsername = gameStore((state) => state.setUsername)
   const storeSetRoomId = gameStore((state) => state.setRoomId)
+
+  // Prefill the name a returning player used last (post-mount: avoids SSR mismatch)
+  useEffect(() => {
+    const saved = gameStore.getState().username
+    if (saved) setUsername(saved)
+  }, [])
 
   const handleCreateRoom = async () => {
     if (!username.trim()) return alert('Please enter a username')

@@ -200,6 +200,7 @@ export default function RoomPage() {
   const params = useParams()
   const roomId = params.roomId as string
   const { username } = gameStore()
+  const hasHydrated = gameStore((s) => s.hasHydrated)
   const hasJoined = useRef(false)
 
   const [room, setRoom] = useState<Room | null>(null)
@@ -247,6 +248,8 @@ export default function RoomPage() {
   }, [roomId, router])
 
   useEffect(() => {
+    // Wait for the persisted session before treating a missing name as "no name"
+    if (!hasHydrated) return
     if (!username) {
       router.push(`/?roomId=${roomId}`)
       return
@@ -331,7 +334,7 @@ export default function RoomPage() {
       sock.off('kicked')
       sock.off('game-started')
     }
-  }, [username, roomId, router])
+  }, [hasHydrated, username, roomId, router])
 
   const handleReady = () => {
     if (!socket) return

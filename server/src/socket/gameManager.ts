@@ -516,13 +516,8 @@ export class GameManager {
 
     this.roomManager.setAnswer(roomId, character.name, hint)
     // Store source theme for crossverse image lookup
-    if (character.sourceTheme) {
-      const r = this.roomManager.getRoom(roomId)
-      if (r) (r as any).sourceTheme = character.sourceTheme
-    } else {
-      const r = this.roomManager.getRoom(roomId)
-      if (r) delete (r as any).sourceTheme
-    }
+    const roomForTheme = this.roomManager.getRoom(roomId)
+    if (roomForTheme) roomForTheme.sourceTheme = character.sourceTheme
     // Store alt answer if available
     if (character.altName) {
       this.altAnswers.set(roomId, character.altName)
@@ -1012,13 +1007,8 @@ export class GameManager {
     this.roundStartTimes.set(roomId, Date.now())
 
     // Update sourceTheme for crossverse image lookup
-    if (character.sourceTheme) {
-      const r = this.roomManager.getRoom(roomId)
-      if (r) (r as any).sourceTheme = character.sourceTheme
-    } else {
-      const r = this.roomManager.getRoom(roomId)
-      if (r) delete (r as any).sourceTheme
-    }
+    const roomForTheme = this.roomManager.getRoom(roomId)
+    if (roomForTheme) roomForTheme.sourceTheme = character.sourceTheme
 
     console.log(`[Game] Reroll in ${roomId}: new character "${character.name}"`)
 

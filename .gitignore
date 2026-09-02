@@ -1,23 +1,41 @@
 # Dependencies
 node_modules/
-npm-debug.log
-yarn-error.log
 .pnp
+.pnp.*
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log
+pnpm-debug.log*
 
 # Next.js
 .next/
 out/
 build/
+*.tsbuildinfo
 
-# Server
+# Server / build output
 dist/
 server/src/**/*.js
 shared/*.js
-.env
-.env.local
-.env.*.local
 
-# IDE
+# Env files (never commit secrets)
+.env
+.env.*
+!.env.example
+
+# Deploy / build caches
+.turbo/
+.vercel/
+.cache/
+
+# Package tarballs
+*.tgz
+
+# IDE / editors
 .vscode/
 .idea/
 *.swp
@@ -27,9 +45,13 @@ shared/*.js
 # OS
 .DS_Store
 Thumbs.db
+ehthumbs.db
+Desktop.ini
 
 # Testing
 coverage/
+
+# Project docs (kept local, not published)
 DEPLOYMENT.md
 DEVELOPMENT.md
 DRAWING_SPECIFICATIONS.md
@@ -37,3 +59,6 @@ IMPLEMENTATION_SUMMARY.md
 RECENT_UPDATES.md
 SOCKET_FLOW_TEST.md
 SOCKET_IO_API.md
+
+AGENTS.md
+CLAUDE.md
