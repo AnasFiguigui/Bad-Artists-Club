@@ -19,14 +19,17 @@ export interface Room {
   totalRounds: number
   drawer?: string
   answer?: string
-  sourceTheme?: string  // For crossverse: which theme the current character came from
+  sourceTheme?: string  // For crossverse: which theme the current character came from (drawer only)
+  referenceImage?: string // Server path of the current character's reference image (drawer only)
   timer: number
   drawTime: number
   scores: Record<string, number>
   maxPlayers: number
   hint?: string
   hintsEnabled: boolean     // whether dynamic hints are shown to guessers
-  turnIndex: number        // which turn within the game (0-based across all rounds)
+  turnIndex: number        // turns completed so far in this game
+  turnNumber?: number      // 1-based position of the current turn within the round
+  turnsThisRound?: number  // how many players take a turn in the current round
   correctGuessers: string[] // socket IDs of players who guessed correctly this turn
 }
 

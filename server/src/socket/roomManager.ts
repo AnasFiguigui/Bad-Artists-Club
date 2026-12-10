@@ -1,10 +1,18 @@
 import type { Room, Player, GameConfig } from '../../../shared/types.js'
 import crypto from 'node:crypto'
+import { GameError } from '../errors.js'
+
+/** Server-wide cap so automated room creation cannot exhaust memory */
+const MAX_ROOMS = 1000
 
 export class RoomManager {
   private readonly rooms: Map<string, Room> = new Map()
 
   createRoom(hostId: string, username: string, config: GameConfig): Room {
+    if (this.rooms.size >= MAX_ROOMS) {
+      throw new GameError('The server is full right now — please try again in a few minutes')
+    }
+
     const roomId = crypto.randomUUID()
     const host: Player = {
       id: hostId,
@@ -41,14 +49,12 @@ export class RoomManager {
 
   addPlayer(roomId: string, userId: string, username: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
-    if (room.players.length >= room.maxPlayers) throw new Error('Room is full')
-    
-    // Prevent duplicate players from the same socket
-    if (room.players.some((p: Player) => p.id === userId)) {
-      console.log(`Player ${userId} already in room ${roomId}, skipping add`)
-      return room
-    }
+    if (!room) throw new GameError('Room not found')
+
+    // Already seated (same socket): nothing to do, even if the room is full
+    if (room.players.some((p: Player) => p.id === userId)) return room
+
+    if (room.players.length >= room.maxPlayers) throw new GameError('Room is full')
 
     const player: Player = {
       id: userId,
@@ -67,10 +73,12 @@ export class RoomManager {
 
   removePlayer(roomId: string, userId: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     room.players = room.players.filter((p: Player) => p.id !== userId)
     delete room.scores[userId]
+    // A departed guesser must not keep counting towards "everyone has guessed"
+    room.correctGuessers = room.correctGuessers.filter((id: string) => id !== userId)
 
     if (room.players.length === 0) {
       this.rooms.delete(roomId)
@@ -81,7 +89,7 @@ export class RoomManager {
 
   setPlayerReady(roomId: string, userId: string, ready: boolean): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     const player = room.players.find((p: Player) => p.id === userId)
     if (player) player.ready = ready
@@ -91,17 +99,17 @@ export class RoomManager {
 
   updateRoomState(roomId: string, state: 'lobby' | 'playing' | 'results'): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
     room.state = state
     return room
   }
 
-  setDrawer(roomId: string, userId: string): Room {
+  setDrawer(roomId: string, userId: string | undefined): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     room.players.forEach((p: Player) => {
-      p.isDrawer = p.id === userId
+      p.isDrawer = userId !== undefined && p.id === userId
     })
 
     room.drawer = userId
@@ -110,7 +118,7 @@ export class RoomManager {
 
   setAnswer(roomId: string, answer: string, hint: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     room.answer = answer
     room.hint = hint
@@ -120,27 +128,23 @@ export class RoomManager {
 
   updateScore(roomId: string, userId: string, points: number): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
-    room.scores[userId] = (room.scores[userId] || 0) + points
+    // Only seated players have a score entry; never resurrect a removed one
+    if (room.scores[userId] === undefined) return room
+    room.scores[userId] += points
 
-    return room
-  }
-
-  incrementRound(roomId: string): Room {
-    const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
-
-    room.round++
     return room
   }
 
   resetRoundState(roomId: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     room.drawer = undefined
     room.answer = undefined
+    room.sourceTheme = undefined
+    room.referenceImage = undefined
     room.hint = undefined
     room.timer = room.drawTime
     room.correctGuessers = []
@@ -155,13 +159,17 @@ export class RoomManager {
 
   resetGameForRestart(roomId: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
 
     room.state = 'playing'
     room.round = 0
     room.turnIndex = 0
+    room.turnNumber = 0
+    room.turnsThisRound = 0
     room.drawer = undefined
     room.answer = undefined
+    room.sourceTheme = undefined
+    room.referenceImage = undefined
     room.hint = undefined
     room.timer = room.drawTime
     room.correctGuessers = []
@@ -179,7 +187,7 @@ export class RoomManager {
 
   resetCorrectGuessers(roomId: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
     room.correctGuessers = []
     return room
   }
@@ -195,7 +203,7 @@ export class RoomManager {
   // Sync room.scores → player.score so PlayerList / ScoreBoard show correct values
   syncPlayerScores(roomId: string): Room {
     const room = this.getRoom(roomId)
-    if (!room) throw new Error('Room not found')
+    if (!room) throw new GameError('Room not found')
     room.players.forEach((p: Player) => {
       p.score = room.scores[p.id] || 0
     })

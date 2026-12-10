@@ -2,7 +2,8 @@
 
 import { useState, useEffect, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { gameStore } from '@/lib/store'
+import { gameStore, USERNAME_PATTERN, ROOM_ID_PATTERN } from '@/lib/store'
+import { leaveCurrentRoom } from '@/lib/socket'
 import LiquidEther from '@/components/LiquidEther'
 import { HandDrawnBorder } from '@/components/HandDrawnBorder'
 import { BackgroundDoodles } from '@/components/BackgroundDoodles'
@@ -14,8 +15,10 @@ function HomeContent() {
   const [joinRoomId, setJoinRoomId] = useState('')
   const [loading, setLoading] = useState(false)
   
-  // Get roomId from URL if provided
-  const roomId = searchParams.get('roomId')
+  // Get roomId from URL if provided. Only a well-formed ID is used: the value
+  // ends up in a route, and anyone can put anything in a link.
+  const roomIdParam = (searchParams.get('roomId') || '').trim().toLowerCase()
+  const roomId = ROOM_ID_PATTERN.test(roomIdParam) ? roomIdParam : null
   const isJoining = !!roomId
   
   // Get store methods
@@ -26,31 +29,55 @@ function HomeContent() {
   useEffect(() => {
     const saved = gameStore.getState().username
     if (saved) setUsername(saved)
+    // Being on the home page means not being in a room. The socket is shared
+    // across pages, so without this a player who clicked "home" or pressed
+    // Back would stay seated in the game as an absent player.
+    leaveCurrentRoom()
+    gameStore.getState().clearSession()
   }, [])
 
+  /** The trimmed name if the server will accept it, otherwise null (after telling the player why) */
+  const readUsername = (): string | null => {
+    const name = username.trim()
+    if (!name) {
+      alert('Please enter a username')
+      return null
+    }
+    if (!USERNAME_PATTERN.test(name)) {
+      alert('Names can be up to 20 characters: letters, numbers, spaces, hyphens and underscores.')
+      return null
+    }
+    return name
+  }
+
   const handleCreateRoom = async () => {
-    if (!username.trim()) return alert('Please enter a username')
+    const name = readUsername()
+    if (!name) return
     setLoading(true)
-    storeSetUsername(username)
+    storeSetUsername(name)
     router.push(`/lobby`)
   }
 
   const handleJoinRoom = async () => {
-    if (!username.trim()) return alert('Please enter a username')
+    const name = readUsername()
+    if (!name) return
     if (!roomId) return alert('Invalid room ID')
     setLoading(true)
-    storeSetUsername(username)
+    storeSetUsername(name)
     storeSetRoomId(roomId)
     router.push(`/room/${roomId}`)
   }
 
   const handleJoinWithId = () => {
-    if (!username.trim()) return alert('Please enter a username')
-    if (!joinRoomId.trim()) return alert('Please enter a room ID')
+    const name = readUsername()
+    if (!name) return
+    // Accept a bare room ID or a pasted invite link
+    const match = /[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/.exec(joinRoomId.trim().toLowerCase())
+    if (!match) return alert('That does not look like a room ID. Paste the ID or the invite link the host shared.')
     setLoading(true)
-    storeSetUsername(username)
-    storeSetRoomId(joinRoomId.trim())
-    router.push(`/room/${joinRoomId.trim()}`)
+    storeSetUsername(name)
+    storeSetRoomId(match[0])
+    router.push(`/room/${match[0]}`)
   }
 
   return (
@@ -105,6 +132,7 @@ function HomeContent() {
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Type here..."
                     onKeyDown={(e) => e.key === 'Enter' && handleJoinRoom()}
+                    maxLength={20}
                     className="w-full px-4 py-2 bg-white/10 border border-white/20 rounded-lg text-white placeholder-gray-100 focus:outline-none focus:border-purple-300/60 backdrop-blur-sm transition-all"
                   />
                 </div>
@@ -134,6 +162,7 @@ function HomeContent() {
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Type here..."
                     onKeyDown={(e) => e.key === 'Enter' && handleCreateRoom()}
+                    maxLength={20}
                     className="w-full px-4 py-2 bg-white/10 border border-white/20 rounded-lg text-white placeholder-gray-100 focus:outline-none focus:border-purple-300/60 backdrop-blur-sm transition-all"
                   />
                 </div>
@@ -163,6 +192,7 @@ function HomeContent() {
                     onChange={(e) => setJoinRoomId(e.target.value)}
                     placeholder="Room code..."
                     onKeyDown={(e) => e.key === 'Enter' && handleJoinWithId()}
+                    maxLength={200}
                     className="flex-1 px-4 py-2 bg-white/10 border border-white/20 rounded-lg text-white placeholder-white focus:outline-none focus:border-blue-300/60 backdrop-blur-sm transition-all text-sm"
                   />
                   <button

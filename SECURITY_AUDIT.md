@@ -15,13 +15,33 @@ These critical issues were discovered and **patched** during this audit session:
 3. **Answer leaked via player-ready broadcast** — `handleReady` broadcast the full room (including answer) to all players. During active play, all guessers received the answer.
    - **Fix**: Now broadcasts `this.sanitizeRoom(updatedRoom)`.
 
+### ✅ FIXED — December 2026 review
+
+4. **Any client could crash the server** — an exception inside a socket handler (missing acknowledgement callback, `null` payload, malformed stroke) ended the Node process, dropping every game. A malformed `/images/%..` URL returned a 500.
+   - **Fix**: every event goes through one wrapper in `index.ts` that validates the payload shape and room ID, rate-limits, and catches errors. Only `GameError` messages are sent to clients; anything else is logged and reported as "Something went wrong".
+
+5. **Seat takeover by username** — `rejoin-room` handed a disconnected player's seat (score, host role) to anyone who sent the same name.
+   - **Fix**: each seat has a random secret token returned only to its owner (`playerToken`), required to reclaim it. Tokens are kept server-side and never appear in room broadcasts.
+
+6. **Answer / source theme leaks** — some broadcasts still carried `answer`, and crossverse `sourceTheme` (which narrows the answer) went to guessers.
+   - **Fix**: all room payloads are built per player (`viewFor` / `publicView`); only the drawer and players who already guessed receive the answer.
+
+7. **Turn lifecycle races** — stale timeouts, double turn endings, `start-game` during a game, and custom-word timers surviving a skip could start two turns at once or end the game early.
+   - **Fix**: one scheduled phase timeout per room, a per-room "turn active" guard, and a per-round record of who has drawn (joining or leaving no longer shifts the turn order).
+
+8. **Kicked players kept receiving room traffic**, canvas clear/undo lacked a membership check outside a turn, and outsiders could consume a room's draw-flood budget. All fixed.
+
+9. **Per-IP connection limit behind a proxy** counted the proxy's address, so in production all players shared one limit. Set `TRUST_PROXY` (see README) to use the real client address; it is ignored unless set, because the header is client-controlled otherwise.
+
+10. **Dependencies** — `npm audit` reported 14 advisories (4 critical). Updated within the existing version ranges plus an override for `ws`; `npm audit` now reports 0.
+
 ### ✅ STRONG PROTECTIONS (Already in place)
 
 **Input Validation**
 - ✅ **Username**: Type + length (1-20) + regex `[a-zA-Z0-9_ -]` only
 - ✅ **Chat Messages**: Type + length (0-200 chars)
-- ✅ **Draw Strokes**: Tool whitelist, bounds (0-1280 × 0-720), point limits (50 partial / 5000 full), size (1-100)
-- ✅ **Room IDs**: Regex `[a-zA-Z0-9-]{1,36}` on draw events
+- ✅ **Draw Strokes**: Rebuilt server-side from validated fields; tool whitelist, `#rrggbb` color, bounds (0-1280 × 0-720), point limits (500 partial / 2000 full), size (1-100)
+- ✅ **Room IDs**: Format-checked on every event that takes one
 - ✅ **Custom Words**: 1-16 chars, alphanumeric + spaces only
 - ✅ **Game Config**: Theme allowlist, rounds 1-10, drawTime allowlist, maxPlayers 2-20
 
@@ -58,16 +78,18 @@ These critical issues were discovered and **patched** during this audit session:
 
 | # | Severity | Issue | Location | Recommendation |
 |---|----------|-------|----------|----------------|
-| 1 | MEDIUM | Missing `isValidRoomId` check on most events (join, chat, restart, kick, settings, etc.) — only draw has it | `index.ts` | Add format validation on all events accepting roomId |
-| 2 | MEDIUM | `handleLeaveRoom` scans ALL rooms O(n) — DoS with many rooms | `gameManager.ts` | Add `socketToRoom: Map<string,string>` index for O(1) lookup |
-| 3 | MEDIUM | Missing `data` null check on several events — throws unhandled if no args | `index.ts` | Add `if (!data) return` guard at top of each handler |
-| 4 | MEDIUM | Canvas `canvasStrokes` can hold 2000 strokes × 5000 points each = ~10M points per room | `gameManager.ts` | Add total point budget per room, not just stroke count |
-| 5 | LOW | No global room count limit — automated room creation DoS possible | `roomManager.ts` | Add server-wide room cap (e.g., 500) |
-| 6 | LOW | `connectionsPerIp` map never cleaned for stale IPs (count=0 entries) | `index.ts` | Add periodic sweep or delete when count reaches 0 |
-| 7 | LOW | `kick-player` targetId not format-validated | `index.ts` | Validate targetId is string ≤ 40 chars |
-| 8 | LOW | Color field only validated as string ≤ 20 chars, not actual color format | `gameManager.ts` | Optionally validate with `/^#[0-9a-fA-F]{3,8}$/` |
-| 9 | LOW | No server-side HTML sanitization of chat (React protects, but defense-in-depth) | `gameManager.ts` | Strip HTML entities server-side before broadcast |
+| 1 | ~~MEDIUM~~ | ✅ Fixed — room ID format is checked on every event | `index.ts` | — |
+| 2 | ~~MEDIUM~~ | ✅ Fixed — `socketToRoom` index, no room scan on leave | `gameManager.ts` | — |
+| 3 | ~~MEDIUM~~ | ✅ Fixed — payload shape checked and handlers wrapped in try/catch | `index.ts` | — |
+| 4 | ~~MEDIUM~~ | ✅ Fixed — 300,000 stored points per room on top of the 2,000 stroke cap | `gameManager.ts` | — |
+| 5 | ~~LOW~~ | ✅ Fixed — server-wide cap of 1,000 rooms | `roomManager.ts` | — |
+| 6 | ~~LOW~~ | ✅ Fixed — entry deleted when an address's count reaches 0 | `index.ts` | — |
+| 7 | ~~LOW~~ | ✅ Fixed — `targetId` type/length checked and must be a player in the room | `gameManager.ts` | — |
+| 8 | ~~LOW~~ | ✅ Fixed — color must match `#rrggbb` | `gameManager.ts` | — |
+| 9 | LOW | No server-side HTML sanitization of chat (React escapes on render; control characters are stripped server-side) | `gameManager.ts` | Strip HTML entities server-side before broadcast |
 | 10 | LOW | No content moderation / profanity filter | — | Add word filter + regex patterns |
+| 11 | LOW | The web app sends only frame/base/form/object CSP directives, not a full script policy | `next.config.mjs` | Add a nonce-based `script-src` (needs testing against Next's inline scripts) |
+| 12 | LOW | All state is in memory: a server restart ends every game, and the server cannot run as multiple instances | `server/` | Redis adapter + shared store if scaling out |
 
 ---
 
@@ -241,7 +263,7 @@ These critical issues were discovered and **patched** during this audit session:
 
 ## 🚨 Known Bugs to Fix
 
-- [ ] Timer sometimes shows negative values (race condition at round end)
+- [x] Timer sometimes shows negative values (race condition at round end)
 - [ ] Chat scroll not always at bottom on mobile
 - [ ] Canvas touch input on iPad feels sluggish
 - [ ] Spectator mode doesn't sync drawing history on join

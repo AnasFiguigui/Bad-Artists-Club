@@ -167,6 +167,8 @@ PORT=3001
 FRONTEND_URL=http://localhost:3000
 NODE_ENV=development
 ```
+Optional: `TRUST_PROXY` (number of reverse proxies in front of the server, see
+Production Deployment) and `MAX_CONNECTIONS_PER_IP` (default `10`).
 
 **Frontend (`apps/web/.env.local`)**:
 ```
@@ -299,6 +301,12 @@ npm run build --workspace=server
 npm start --workspace=server
 ```
 Set `PORT`, `FRONTEND_URL`, `NODE_ENV` variables.
+
+Hosts such as Railway and Render put a reverse proxy in front of the server, so
+also set `TRUST_PROXY=1` (the number of proxies in front of it). Without it,
+every player appears to connect from the proxy's address and they all share one
+per-IP connection limit (10 by default, `MAX_CONNECTIONS_PER_IP`). Leave
+`TRUST_PROXY` unset when clients connect to the server directly.
 
 ### Recommended Scaling
 1. Add Redis for session persistence

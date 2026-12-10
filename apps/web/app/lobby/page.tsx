@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { initSocket, getSocket } from '@/lib/socket'
+import { copyText } from '@/lib/clipboard'
 import { gameStore } from '@/lib/store'
 import { Room, GameConfig } from '@/lib/types'
 import LiquidEther from '@/components/LiquidEther'
@@ -35,7 +36,7 @@ export default function LobbyPage() {
   const { username } = gameStore()
   const [room, setRoom] = useState<Room | null>(null)
   const [config, setConfig] = useState<GameConfig>(DEFAULT_CONFIG)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'link' | 'id' | null>(null)
   const hasCreated = useRef(false)
 
   useEffect(() => {
@@ -44,7 +45,73 @@ export default function LobbyPage() {
       return
     }
 
+    // A saved room and seat token on first mount means this page was refreshed
+    // (or reached with Back). Return to that room instead of creating another
+    // one and abandoning the players in the first.
+    if (!hasCreated.current) {
+      const saved = gameStore.getState()
+      if (saved.roomId && saved.playerToken) {
+        router.replace(`/room/${saved.roomId}`)
+        return
+      }
+    }
+
     const socket = initSocket()
+
+    // This page is the host's view; anyone who is no longer host uses the room page
+    const leaveHostView = () => {
+      const id = gameStore.getState().roomId
+      if (id) router.replace(`/room/${id}`)
+    }
+
+    socket.on('host-changed', ({ newHostId }: { newHostId: string }) => {
+      if (newHostId !== socket.id) leaveHostView()
+    })
+
+    socket.on('settings-updated', (updatedRoom: Room) => {
+      setRoom(updatedRoom)
+    })
+
+    socket.on('kicked', () => {
+      gameStore.getState().clearSession()
+      alert('You have been kicked from the room.')
+      router.push('/')
+    })
+
+    socket.on('session-replaced', () => {
+      gameStore.getState().clearSession()
+      alert('This room was opened in another tab or window, so this one was disconnected from it.')
+      router.push('/')
+    })
+
+    // After a dropped connection the socket comes back with a new ID and is no
+    // longer in the room: reclaim the seat with our token.
+    let initialConnect = !socket.connected
+    const onConnect = () => {
+      if (initialConnect) {
+        initialConnect = false
+        return
+      }
+      const { roomId, playerToken } = gameStore.getState()
+      if (!roomId) return
+      socket.emit('rejoin-room', { roomId, username, token: playerToken }, (response: { success: boolean; room: Room | null; playerToken?: string }) => {
+        if (!response.success || !response.room) {
+          gameStore.getState().clearSession()
+          alert('Connection to the room was lost and it no longer exists.')
+          router.push('/')
+          return
+        }
+        if (response.playerToken) gameStore.setState({ playerToken: response.playerToken })
+        if (response.room.state !== 'lobby') {
+          router.push('/game')
+        } else if (response.room.host !== socket.id) {
+          leaveHostView()
+        } else {
+          setRoom(response.room)
+        }
+      })
+    }
+    socket.on('connect', onConnect)
 
     // Listen for room created event
     socket.on('room-created', (createdRoom: Room) => {
@@ -92,11 +159,13 @@ export default function LobbyPage() {
     // Create room (only once — prevents React Strict Mode double-emit)
     if (!hasCreated.current) {
       hasCreated.current = true
-      socket.emit('create-room', { config, username }, (response: { success: boolean; roomId: string }) => {
-        if (!response.success) {
-          alert('Failed to create room')
+      socket.emit('create-room', { config, username }, (response: { success: boolean; roomId?: string; playerToken?: string; error?: string }) => {
+        if (!response.success || !response.roomId) {
+          alert(response.error || 'Failed to create room')
           router.push('/')
+          return
         }
+        gameStore.setState({ roomId: response.roomId, playerToken: response.playerToken ?? null })
       })
     }
 
@@ -106,8 +175,13 @@ export default function LobbyPage() {
       socket.off('player-ready')
       socket.off('player-left')
       socket.off('game-started')
+      socket.off('host-changed')
+      socket.off('settings-updated')
+      socket.off('kicked')
+      socket.off('session-replaced')
+      socket.off('connect', onConnect)
     }
-  }, [username, router])
+  }, [username, router]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleStartGame = () => {
     const socket = getSocket()
@@ -146,11 +220,12 @@ export default function LobbyPage() {
     }
   }
 
-  const handleCopyLink = () => {
-    const link = `${globalThis.location.origin}/?roomId=${room?.id}`
-    navigator.clipboard.writeText(link)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+  const handleCopy = async (what: 'link' | 'id') => {
+    if (!room) return
+    const text = what === 'link' ? `${globalThis.location.origin}/?roomId=${room.id}` : room.id
+    if (!(await copyText(text))) return
+    setCopied(what)
+    setTimeout(() => setCopied(null), 2000)
   }
 
   if (!room) {
@@ -320,7 +395,7 @@ export default function LobbyPage() {
                     </span>
                   </div>
                 ))}
-                {Array.from({ length: Math.max(0, config.maxPlayers - room.players.length) }).map((_, i) => (
+                {Array.from({ length: Math.max(0, (room.maxPlayers || config.maxPlayers) - room.players.length) }).map((_, i) => (
                   <div
                     key={`empty-${i}`}
                     className="border border-dashed border-white/10 p-3.5 rounded-lg flex items-center gap-2.5"
@@ -374,22 +449,18 @@ export default function LobbyPage() {
             <div className="space-y-2">
               <button
                 type="button"
-                onClick={handleCopyLink}
+                onClick={() => handleCopy('link')}
                 className="w-full bg-gradient-to-r from-blue-500/50 to-blue-600/40 hover:from-blue-500/60 hover:to-blue-600/50 border border-blue-400/40 text-blue-100 hover:text-blue-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
               >
-                {copied ? '✓ Copied!' : '📋 Copy Invite Link'}
+                {copied === 'link' ? '✓ Copied!' : '📋 Copy Invite Link'}
               </button>
               
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(room.id)
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 2000)
-                }}
+                onClick={() => handleCopy('id')}
                 className="w-full bg-gradient-to-r from-cyan-500/25 to-cyan-600/25 hover:from-cyan-500/35 hover:to-cyan-600/45 border border-cyan-400/40 text-cyan-100 hover:text-cyan-50 px-4 py-2.5 rounded-lg font-bold backdrop-blur-sm transition-all text-sm"
               >
-                {copied ? '✓ Copied!' : `🎮 Copy Room ID`}
+                {copied === 'id' ? '✓ Copied!' : `🎮 Copy Room ID`}
               </button>
             </div>
           </div>

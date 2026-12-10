@@ -1,4 +1,5 @@
 import express from 'express'
+import type { NextFunction, Request, Response } from 'express'
 import { createServer } from 'node:http'
 import { Server, Socket } from 'socket.io'
 import cors from 'cors'
@@ -7,6 +8,7 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { RoomManager } from './socket/roomManager.js'
 import { GameManager } from './socket/gameManager.js'
+import { GameError } from './errors.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -17,35 +19,60 @@ while (!fs.existsSync(path.join(serverRoot, 'package.json'))) {
   serverRoot = path.dirname(serverRoot)
 }
 
+const isProduction = process.env.NODE_ENV === 'production'
+
 // Validate required env vars in production
-if (process.env.NODE_ENV === 'production' && !process.env.FRONTEND_URL) {
+if (isProduction && !process.env.FRONTEND_URL) {
   throw new Error('FRONTEND_URL environment variable is required in production')
 }
 
+function readPositiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value ?? '', 10)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+
+// Number of reverse proxies in front of this server (Railway/Render/nginx = 1).
+// Only when set do we believe X-Forwarded-For — the header is trivially
+// spoofable by anyone who can reach the server directly.
+const TRUST_PROXY_HOPS = readPositiveInt(process.env.TRUST_PROXY, 0)
+const MAX_CONNECTIONS_PER_IP = readPositiveInt(process.env.MAX_CONNECTIONS_PER_IP, 10)
+
+if (isProduction && TRUST_PROXY_HOPS === 0) {
+  console.warn(
+    '[Config] TRUST_PROXY is not set. Behind a reverse proxy every player appears to come from the ' +
+    `proxy's address, so the limit of ${MAX_CONNECTIONS_PER_IP} connections per IP applies to all players combined. ` +
+    'Set TRUST_PROXY=1 if the server runs behind a single proxy.'
+  )
+}
+
+const corsOrigin = process.env.FRONTEND_URL || /^http:\/\/localhost:\d+$/
+
 const app = express()
+app.disable('x-powered-by')
+if (TRUST_PROXY_HOPS > 0) app.set('trust proxy', TRUST_PROXY_HOPS)
+
 const httpServer = createServer(app)
 const io = new Server(httpServer, {
   cors: {
-    origin: process.env.FRONTEND_URL || /^http:\/\/localhost:\d+$/,
+    origin: corsOrigin,
     methods: ['GET', 'POST'],
   },
   transports: ['websocket', 'polling'],
-  perMessageDeflate: process.env.NODE_ENV !== 'production',
+  perMessageDeflate: !isProduction,
   maxHttpBufferSize: 1e5, // 100KB max message
 })
 
-app.use(cors({
-  origin: process.env.FRONTEND_URL || /^http:\/\/localhost:\d+$/,
-}))
-app.use(express.json({ limit: '1kb' }))
+app.use(cors({ origin: corsOrigin }))
 
-// Security headers
+// Security headers. This server only returns JSON and images, so it can use
+// the strictest possible content policy.
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('X-Frame-Options', 'DENY')
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
   res.setHeader('X-XSS-Protection', '0')
-  if (process.env.NODE_ENV === 'production') {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
+  if (isProduction) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   }
   next()
@@ -53,22 +80,61 @@ app.use((_req, res, next) => {
 
 // Serve static files (character images) with path traversal protection and cache
 app.use('/images', (req, res, next) => {
-  const decodedPath = decodeURIComponent(req.path)
-  if (decodedPath.includes('..')) {
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(req.path)
+  } catch {
+    // Malformed percent-encoding
+    return res.status(400).json({ error: 'Invalid path' })
+  }
+  if (decodedPath.includes('..') || decodedPath.includes('\0')) {
     return res.status(400).json({ error: 'Invalid path' })
   }
   next()
-}, express.static(path.join(serverRoot, 'public', 'images'), { maxAge: '7d' }))
+}, express.static(path.join(serverRoot, 'public', 'images'), { maxAge: '7d', dotfiles: 'ignore', index: false }))
+
+// Health check
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok' })
+})
+
+app.use((_req, res) => {
+  res.status(404).json({ error: 'Not found' })
+})
+
+// Never send stack traces or internal messages to clients
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500
+  if (status >= 500) console.error('[HTTP] Unhandled error:', err)
+  res.status(status >= 400 && status < 600 ? status : 500).json({ error: status >= 500 ? 'Internal server error' : 'Bad request' })
+})
 
 const roomManager = new RoomManager()
 const gameManager = new GameManager(io, roomManager)
 
+// ---------------------------------------------------------------------------
 // Per-IP connection limit
+// ---------------------------------------------------------------------------
+
 const connectionsPerIp = new Map<string, number>()
-const MAX_CONNECTIONS_PER_IP = 10
+
+function getClientIp(socket: Socket): string {
+  if (TRUST_PROXY_HOPS > 0) {
+    const header = socket.handshake.headers['x-forwarded-for']
+    const chain = (Array.isArray(header) ? header.join(',') : header ?? '')
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+    // Each trusted proxy appends the address it saw, so the client is
+    // TRUST_PROXY_HOPS entries from the end; anything before that is client-supplied.
+    const ip = chain[chain.length - TRUST_PROXY_HOPS]
+    if (ip) return ip
+  }
+  return socket.handshake.address
+}
 
 io.use((socket, next) => {
-  const ip = socket.handshake.address
+  const ip = getClientIp(socket)
   const count = connectionsPerIp.get(ip) || 0
   if (count >= MAX_CONNECTIONS_PER_IP) {
     return next(new Error('Too many connections from this IP'))
@@ -85,7 +151,10 @@ io.use((socket, next) => {
   next()
 })
 
-// Simple per-socket rate limiter
+// ---------------------------------------------------------------------------
+// Per-socket rate limiter
+// ---------------------------------------------------------------------------
+
 const rateLimits = new Map<string, Map<string, number[]>>()
 
 function rateLimit(socketId: string, event: string, max: number, windowMs: number): boolean {
@@ -93,285 +162,197 @@ function rateLimit(socketId: string, event: string, max: number, windowMs: numbe
   const events = rateLimits.get(socketId)!
   const now = Date.now()
   const timestamps = (events.get(event) || []).filter(t => now - t < windowMs)
-  if (timestamps.length >= max) return false
+  if (timestamps.length >= max) {
+    events.set(event, timestamps)
+    return false
+  }
   timestamps.push(now)
   events.set(event, timestamps)
   return true
 }
 
-// Health check
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' })
-})
-
 function isValidRoomId(roomId: unknown): roomId is string {
   return typeof roomId === 'string' && /^[a-f0-9-]{36}$/.test(roomId)
 }
 
+// ---------------------------------------------------------------------------
 // Socket.IO events
+// ---------------------------------------------------------------------------
+
+type Payload = Record<string, unknown>
+type Reply = Record<string, unknown>
+
+interface EventOptions {
+  /** Max events per window, per socket */
+  max: number
+  windowMs: number
+  /** Message returned when the rate limit is hit */
+  limitMessage?: string
+  /** Events that do not target an existing room (create-room) skip the roomId check */
+  needsRoom?: boolean
+  /** Shape of a failure reply, for events whose clients expect something other than { success, error } */
+  failure?: (message: string) => Reply
+}
+
+const defaultFailure = (message: string): Reply => ({ success: false, error: message })
+
+/**
+ * Register a socket event behind the checks every handler needs. Everything a
+ * client sends is untrusted — including whether it sent a payload or an
+ * acknowledgement callback at all — and an exception that escapes a handler
+ * would take the whole server down, so nothing is allowed to.
+ */
+function on(
+  socket: Socket,
+  event: string,
+  options: EventOptions,
+  handler: (data: Payload & { roomId: string }) => Reply | void,
+): void {
+  const failure = options.failure ?? defaultFailure
+  const needsRoom = options.needsRoom ?? true
+
+  socket.on(event, (...args: unknown[]) => {
+    const last = args.at(-1)
+    const ack = typeof last === 'function' ? (last as (response: Reply) => void) : undefined
+    const raw = args[0] === ack ? undefined : args[0]
+    const reply = (response: Reply) => {
+      if (!ack) return
+      try {
+        ack(response)
+      } catch (err) {
+        console.error(`[${event}] Failed to send acknowledgement:`, err)
+      }
+    }
+
+    try {
+      if (!rateLimit(socket.id, event, options.max, options.windowMs)) {
+        return reply(failure(options.limitMessage ?? 'Too many requests'))
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return reply(failure('Invalid request'))
+      }
+      const data = raw as Payload & { roomId: string }
+      if (needsRoom && !isValidRoomId(data.roomId)) {
+        return reply(failure('Invalid room'))
+      }
+      reply(handler(data) ?? { success: true })
+    } catch (error) {
+      if (error instanceof GameError) {
+        reply(failure(error.message))
+      } else {
+        console.error(`[${event}] Unexpected error:`, error)
+        reply(failure('Something went wrong'))
+      }
+    }
+  })
+}
+
+const noRoom = (): Reply => ({ success: false, room: null })
+
 io.on('connection', (socket: Socket) => {
   console.log(`User connected: ${socket.id}`)
 
-  socket.on('join-room', (data: { roomId: string; username: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'join-room', 5, 10000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      const room = gameManager.handleJoinRoom(socket, data.roomId, data.username)
-      callback({ success: true, room })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'create-room', { max: 3, windowMs: 10000, needsRoom: false }, (data) => {
+    const { roomId, playerToken } = gameManager.handleCreateRoom(socket, data)
+    return { success: true, roomId, playerToken }
   })
 
-  socket.on('create-room', (data, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'create-room', 3, 10000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    try {
-      const roomId = gameManager.handleCreateRoom(socket, data)
-      callback({ success: true, roomId })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'join-room', { max: 5, windowMs: 10000 }, (data) => {
+    const { room, playerToken } = gameManager.handleJoinRoom(socket, data.roomId, data.username)
+    return { success: true, room, playerToken }
   })
 
-  socket.on('ready', (data: { roomId: string }, callback) => {
-    if (!rateLimit(socket.id, 'ready', 5, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      console.log(`ready event - socket.id: ${socket.id}, roomId: ${data.roomId}`)
-      gameManager.handleReady(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'rejoin-room', { max: 3, windowMs: 5000, failure: noRoom }, (data) => {
+    const result = gameManager.handleRejoinRoom(socket, data.roomId, data.username, data.token)
+    if (!result) return noRoom()
+    return { success: true, room: result.room, playerToken: result.playerToken }
   })
 
-  socket.on('start-game', (data: { roomId: string }, callback) => {
-    if (!rateLimit(socket.id, 'start-game', 2, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      console.log(`start-game event - socket.id: ${socket.id}, roomId: ${data.roomId}`)
-      gameManager.handleStartGame(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'request-game-state', { max: 5, windowMs: 5000, failure: noRoom }, (data) => {
+    const room = gameManager.handleRequestGameState(socket, data.roomId)
+    return { success: !!room, room }
   })
 
-  socket.on('enter-free-draw', (data: { roomId: string }, callback) => {
-    if (!rateLimit(socket.id, 'enter-free-draw', 2, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleEnterFreeDraw(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'ready', { max: 5, windowMs: 5000 }, (data) => {
+    gameManager.handleReady(socket, data.roomId)
   })
 
-  socket.on('draw', (data) => {
-    if (!rateLimit(socket.id, 'draw', 60, 1000)) return
-    if (!data || !isValidRoomId(data.roomId)) return
+  on(socket, 'start-game', { max: 2, windowMs: 5000 }, (data) => {
+    gameManager.handleStartGame(socket, data.roomId)
+  })
+
+  on(socket, 'enter-free-draw', { max: 2, windowMs: 5000 }, (data) => {
+    gameManager.handleEnterFreeDraw(socket, data.roomId)
+  })
+
+  on(socket, 'restart-game', { max: 2, windowMs: 10000 }, (data) => {
+    gameManager.handleRestartGame(socket, data.roomId)
+  })
+
+  on(socket, 'end-game', { max: 2, windowMs: 10000 }, (data) => {
+    gameManager.handleEndGame(socket, data.roomId)
+  })
+
+  on(socket, 'update-settings', { max: 5, windowMs: 5000 }, (data) => {
+    gameManager.handleUpdateSettings(socket, data.roomId, data.settings)
+  })
+
+  on(socket, 'kick-player', { max: 3, windowMs: 10000 }, (data) => {
+    gameManager.handleKickPlayer(socket, data.roomId, data.targetId)
+  })
+
+  on(socket, 'toggle-spectator', { max: 3, windowMs: 5000 }, (data) => {
+    return gameManager.handleToggleSpectator(socket, data.roomId)
+  })
+
+  on(socket, 'chat-message', { max: 2, windowMs: 2000, limitMessage: 'Sending too fast' }, (data) => {
+    return gameManager.handleChatMessage(socket, data.roomId, data.message)
+  })
+
+  on(socket, 'reroll', { max: 3, windowMs: 20000, limitMessage: 'Too many rerolls' }, (data) => {
+    return gameManager.handleReroll(socket, data.roomId)
+  })
+
+  on(socket, 'submit-custom-word', { max: 3, windowMs: 5000 }, (data) => {
+    return gameManager.handleSubmitCustomWord(socket, data.roomId, data.word)
+  })
+
+  on(socket, 'skip-turn', { max: 2, windowMs: 5000 }, (data) => {
+    gameManager.handleSkipTurn(socket, data.roomId)
+  })
+
+  on(socket, 'draw', { max: 60, windowMs: 1000 }, (data) => {
     gameManager.handleDraw(socket, data)
   })
 
-  socket.on('chat-message', (data: { roomId: string; message: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'chat-message', 2, 2000)) {
-      return callback({ success: false, error: 'Sending too fast' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      const result = gameManager.handleChatMessage(socket, data.roomId, data.message)
-      callback(result)
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'clear-canvas', { max: 5, windowMs: 5000 }, (data) => {
+    gameManager.handleClearCanvas(socket, data.roomId)
   })
 
-  socket.on('request-game-state', (data: { roomId: string }, callback) => {
-    if (!rateLimit(socket.id, 'request-game-state', 5, 5000)) {
-      return callback({ success: false, room: null })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, room: null })
-    const room = gameManager.handleRequestGameState(socket, data.roomId)
-    callback({ success: !!room, room })
+  on(socket, 'undo', { max: 10, windowMs: 5000 }, (data) => {
+    gameManager.handleUndo(socket, data.roomId)
   })
 
-  socket.on('rejoin-room', (data: { roomId: string; username: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'rejoin-room', 3, 5000)) {
-      return callback({ success: false, room: null })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, room: null })
-    if (!data.username || typeof data.username !== 'string') return callback({ success: false, room: null })
-    try {
-      const result = gameManager.handleRejoinRoom(socket, data.roomId, data.username)
-      callback({ success: !!result, room: result })
-    } catch (error) {
-      console.error('[Rejoin] Error:', error)
-      callback({ success: false, room: null })
-    }
-  })
-
-  socket.on('restart-game', (data: { roomId: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'restart-game', 2, 10000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleRestartGame(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('end-game', (data: { roomId: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'end-game', 2, 10000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleEndGame(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('reroll', (data: { roomId: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'reroll', 3, 20000)) {
-      return callback({ success: false, error: 'Too many rerolls' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      const result = gameManager.handleReroll(socket, data.roomId)
-      callback(result)
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('submit-custom-word', (data: { roomId: string; word: string }, callback) => {
-    if (!rateLimit(socket.id, 'submit-custom-word', 3, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      const result = gameManager.handleSubmitCustomWord(socket, data.roomId, data.word)
-      callback(result)
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('skip-turn', (data: { roomId: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'skip-turn', 2, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleSkipTurn(socket, data.roomId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('kick-player', (data: { roomId: string; targetId: string }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'kick-player', 3, 10000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleKickPlayer(socket, data.roomId, data.targetId)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('update-settings', (data: { roomId: string; settings: { theme?: string; rounds?: number; drawTime?: number; maxPlayers?: number; hintsEnabled?: boolean } }, callback) => {
-    if (typeof callback !== 'function') return
-    if (!rateLimit(socket.id, 'update-settings', 5, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      gameManager.handleUpdateSettings(socket, data.roomId, data.settings)
-      callback({ success: true })
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
-  })
-
-  socket.on('clear-canvas', (data: { roomId: string }) => {
-    if (!rateLimit(socket.id, 'clear-canvas', 5, 5000)) return
-    if (!isValidRoomId(data.roomId)) return
-    try {
-      gameManager.handleClearCanvas(socket, data.roomId)
-    } catch (error) {
-      console.error('[Clear] Error:', error)
-    }
-  })
-
-  socket.on('undo', (data: { roomId: string }) => {
-    if (!rateLimit(socket.id, 'undo', 10, 5000)) return
-    if (!isValidRoomId(data.roomId)) return
-    try {
-      gameManager.handleUndo(socket, data.roomId)
-    } catch (error) {
-      console.error('[Undo] Error:', error)
-    }
-  })
-
-  socket.on('vote-reaction', (data: { roomId: string; type: string }) => {
-    if (!rateLimit(socket.id, 'vote-reaction', 2, 5000)) return
-    if (!isValidRoomId(data.roomId)) return
-    try {
-      gameManager.handleVoteReaction(socket, data.roomId, data.type)
-    } catch (error) {
-      console.error('[Vote] Error:', error)
-    }
-  })
-
-  socket.on('toggle-spectator', (data: { roomId: string }, callback) => {
-    if (!rateLimit(socket.id, 'toggle-spectator', 3, 5000)) {
-      return callback({ success: false, error: 'Too many requests' })
-    }
-    if (!isValidRoomId(data.roomId)) return callback({ success: false, error: 'Invalid room' })
-    try {
-      const result = gameManager.handleToggleSpectator(socket, data.roomId)
-      callback(result)
-    } catch (error) {
-      callback({ success: false, error: (error as Error).message })
-    }
+  on(socket, 'vote-reaction', { max: 2, windowMs: 5000 }, (data) => {
+    gameManager.handleVoteReaction(socket, data.roomId, data.type)
   })
 
   socket.on('leave-room', () => {
-    gameManager.handleLeaveRoom(socket)
+    try {
+      if (!rateLimit(socket.id, 'leave-room', 5, 5000)) return
+      gameManager.handleLeaveRoom(socket)
+    } catch (error) {
+      console.error('[leave-room] Unexpected error:', error)
+    }
   })
 
   socket.on('disconnect', () => {
     console.log(`User disconnected: ${socket.id}`)
-    gameManager.handleDisconnect(socket)
+    try {
+      gameManager.handleDisconnect(socket)
+    } catch (error) {
+      console.error('[disconnect] Unexpected error:', error)
+    }
     rateLimits.delete(socket.id)
   })
 })
@@ -389,7 +370,12 @@ setInterval(() => {
     }
     if (events.size === 0) rateLimits.delete(socketId)
   }
-}, 60000)
+}, 60000).unref()
+
+// A rejected promise must not take every running game down with it
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] Unhandled promise rejection:', reason)
+})
 
 httpServer.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`)

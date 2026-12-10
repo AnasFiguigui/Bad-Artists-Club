@@ -25,6 +25,21 @@ export interface CanvasHandle {
 
 const MAX_HISTORY = 30
 const STREAM_THROTTLE_MS = 30
+// A stroke is sent to the server as one message, and the server drops the
+// connection if a message exceeds 100KB. Long strokes are therefore split into
+// chunks, and coordinates are rounded to keep each chunk small.
+const MAX_STROKE_POINTS = 1500
+
+const CANVAS_WIDTH = 1280
+const CANVAS_HEIGHT = 720
+
+/** Clamp to the canvas and round to one decimal (what the server stores) */
+function toCanvasPoint(x: number, y: number): { x: number; y: number } {
+  return {
+    x: Math.round(Math.max(0, Math.min(CANVAS_WIDTH, x)) * 10) / 10,
+    y: Math.round(Math.max(0, Math.min(CANVAS_HEIGHT, y)) * 10) / 10,
+  }
+}
 
 function fillPixels(
   data: Uint8ClampedArray,
@@ -170,8 +185,8 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       const canvas = canvasRef.current
       if (!canvas) return
 
-      canvas.width = 1280
-      canvas.height = 720
+      canvas.width = CANVAS_WIDTH
+      canvas.height = CANVAS_HEIGHT
 
       const context = canvas.getContext('2d', { willReadFrequently: true })
       if (!context) return
@@ -182,8 +197,8 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
       const preview = previewCanvasRef.current
       if (preview) {
-        preview.width = 1280
-        preview.height = 720
+        preview.width = CANVAS_WIDTH
+        preview.height = CANVAS_HEIGHT
         previewCtxRef.current = preview.getContext('2d')
       }
     }, [])
@@ -331,13 +346,10 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
         return
       }
 
-      if (remoteStreamActiveRef.current.has(stroke.userId)) {
-        remoteStreamActiveRef.current.delete(stroke.userId)
-        if (SHAPE_TOOLS.has(stroke.tool) && stroke.points.length >= 2) {
-          drawShapeOnCtx(ctx, stroke.tool, stroke.points[0], stroke.points.at(-1)!, stroke.color, stroke.size)
-        }
-        return
-      }
+      // A complete brush/eraser stroke that follows its own partials is already
+      // on screen. Anything else (fills, shapes, replayed strokes) is drawn now.
+      const wasStreaming = remoteStreamActiveRef.current.delete(stroke.userId)
+      if (wasStreaming && (stroke.tool === 'brush' || stroke.tool === 'eraser')) return
 
       saveSnapshot()
       renderStrokeContent(ctx, stroke)
@@ -347,6 +359,9 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       if (!contextRef.current || !canvasRef.current) return
       contextRef.current.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height)
       historyRef.current = []
+      // A stream cut short by the clear (turn ended mid-stroke) must not make
+      // us skip that player's next complete stroke
+      remoteStreamActiveRef.current.clear()
     }, [])
 
     const undoCanvas = useCallback(() => {
@@ -423,10 +438,7 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       const rect = canvas.getBoundingClientRect()
       const scaleX = canvas.width / rect.width
       const scaleY = canvas.height / rect.height
-      return {
-        x: Math.max(0, Math.min(canvas.width, (e.clientX - rect.left) * scaleX)),
-        y: Math.max(0, Math.min(canvas.height, (e.clientY - rect.top) * scaleY)),
-      }
+      return toCanvasPoint((e.clientX - rect.left) * scaleX, (e.clientY - rect.top) * scaleY)
     }
 
     const getScaledCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -435,23 +447,20 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       const rect = canvas.getBoundingClientRect()
       const scaleX = canvas.width / rect.width
       const scaleY = canvas.height / rect.height
-      return {
-        x: e.nativeEvent.offsetX * scaleX,
-        y: e.nativeEvent.offsetY * scaleY,
-      }
+      return toCanvasPoint(e.nativeEvent.offsetX * scaleX, e.nativeEvent.offsetY * scaleY)
     }
 
     const getTouchCoords = (e: React.TouchEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current
-      if (!canvas) return { x: 0, y: 0 }
+      if (!canvas) return null
       const rect = canvas.getBoundingClientRect()
       const touch = e.touches[0] || e.changedTouches[0]
+      if (!touch) return null
       const scaleX = canvas.width / rect.width
       const scaleY = canvas.height / rect.height
-      return {
-        x: (touch.clientX - rect.left) * scaleX,
-        y: (touch.clientY - rect.top) * scaleY,
-      }
+      // Clamp: a finger dragged past the edge would otherwise produce
+      // out-of-range points and the server would reject the whole stroke
+      return toCanvasPoint((touch.clientX - rect.left) * scaleX, (touch.clientY - rect.top) * scaleY)
     }
 
     // Draw one local stroke segment statelessly. The 2D context is shared with
@@ -505,9 +514,25 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       })
     }
 
+    // Very long strokes are sent as several complete strokes: finish the
+    // current chunk and start the next one from its last point, so the line
+    // stays continuous and no single message gets too large.
+    const splitLongStroke = () => {
+      if (pointsRef.current.length < MAX_STROKE_POINTS) return
+      const lastPoint = pointsRef.current.at(-1)
+      if (!lastPoint) return
+      if (lastEmitIndexRef.current < pointsRef.current.length) emitPartial()
+      emitComplete()
+      saveSnapshot()
+      pointsRef.current = [lastPoint]
+      lastEmitIndexRef.current = 0
+    }
+
     // --- Mouse handlers ---
     const startDrawing = (e: React.MouseEvent<HTMLCanvasElement>) => {
       if (!isDrawer || !contextRef.current) return
+      // Left button only, and never start a second stroke on top of one in progress
+      if (e.button !== 0 || isDrawingRef.current) return
       const { x, y } = getScaledCoords(e)
 
       if (currentToolRef.current === 'fill') {
@@ -590,6 +615,7 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
         if (now - lastEmitTimeRef.current >= STREAM_THROTTLE_MS) {
           emitPartial()
         }
+        splitLongStroke()
       }
 
       const handleUp = () => {
@@ -628,8 +654,12 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
     const startDrawingTouch = (e: React.TouchEvent<HTMLCanvasElement>) => {
       if (!isDrawer || !contextRef.current) return
       e.preventDefault()
+      // A second finger must not restart the stroke already in progress
+      if (isDrawingRef.current) return
 
-      const { x, y } = getTouchCoords(e)
+      const coords = getTouchCoords(e)
+      if (!coords) return
+      const { x, y } = coords
 
       if (currentToolRef.current === 'fill') {
         saveSnapshot()
@@ -663,7 +693,9 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       if (!isDrawingRef.current || !contextRef.current) return
       e.preventDefault()
 
-      const { x, y } = getTouchCoords(e)
+      const coords = getTouchCoords(e)
+      if (!coords) return
+      const { x, y } = coords
 
       // Shape preview via touch (on the overlay canvas)
       if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current) {
@@ -684,6 +716,7 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
       if (now - lastEmitTimeRef.current >= STREAM_THROTTLE_MS) {
         emitPartial()
       }
+      splitLongStroke()
     }
 
     const stopDrawingTouch = (e: React.TouchEvent<HTMLCanvasElement>) => {
@@ -693,8 +726,13 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
 
       // Finalize shape via touch
       if (SHAPE_TOOLS.has(currentToolRef.current) && shapeStartRef.current) {
-        const { x, y } = getTouchCoords(e)
+        const end = getTouchCoords(e)
         clearPreview()
+        if (!end) {
+          shapeStartRef.current = null
+          return
+        }
+        const { x, y } = end
         // Snapshot at commit time so undo keeps remote strokes drawn mid-drag
         saveSnapshot()
         drawShapeOnCtx(contextRef.current!, currentToolRef.current, shapeStartRef.current, { x, y }, currentColorRef.current, currentSizeRef.current)
@@ -734,6 +772,7 @@ export const Canvas = forwardRef<CanvasHandle, CanvasProps>(
           onTouchStart={startDrawingTouch}
           onTouchMove={drawTouch}
           onTouchEnd={stopDrawingTouch}
+          onTouchCancel={stopDrawingTouch}
           className={`border-2 border-indigo-500/50 rounded-lg bg-white w-full h-full touch-none ${
             isDrawer ? '' : 'pointer-events-none'
           }`}

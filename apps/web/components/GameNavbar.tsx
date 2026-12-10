@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { copyText } from '@/lib/clipboard'
 
 interface GameNavbarProps {
   roomId: string
@@ -82,11 +83,16 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
   const router = useRouter()
   const [copied, setCopied] = useState(false)
 
-  const handleCopyLink = () => {
+  const handleCopyLink = async () => {
     const link = `${globalThis.location.origin}/room/${roomId}`
-    navigator.clipboard.writeText(link)
+    if (!(await copyText(link))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
+  }
+
+  // The home page gives up our seat, so make sure that is what the player wants
+  const handleGoHome = () => {
+    if (confirm('Leave this room and go back to the home page?')) router.push('/')
   }
 
   const timerPercent = totalTime > 0 ? (timeRemaining / totalTime) * 100 : 0
@@ -96,7 +102,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
     <nav className="flex items-center justify-between bg-gray-900/90 border-b px-2 sm:px-4 h-12 sm:h-14 shrink-0" style={{ borderColor: `${themeColor || '#6366f1'}80` }}>
       {/* Left: Logo + Round info */}
       <div className="flex items-center gap-2 sm:gap-4 min-w-0">
-        <button type="button" onClick={() => router.push('/')} className="w-10 h-10 sm:w-9 sm:h-9 flex-shrink-0 hover:opacity-80 transition-opacity" title="Home">
+        <button type="button" onClick={handleGoHome} className="w-10 h-10 sm:w-9 sm:h-9 flex-shrink-0 hover:opacity-80 transition-opacity" title="Leave room">
           <img src="/images/logo-bac-txt-white.svg" alt="Bad Artists Club" className="w-full h-full object-contain" />
         </button>
         <div className="bold text-xs hidden md:block font-medium text-white">
@@ -108,7 +114,7 @@ export function GameNavbar(props: Readonly<GameNavbarProps>) {
       <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 justify-center">
         {renderCenterContent(props)}
         <div className={`font-bold text-base sm:text-xl tabular-nums ${timerColor}`}>
-          {gameEnded ? '' : `${timeRemaining}s`}
+          {gameEnded ? '' : `${Math.max(timeRemaining, 0)}s`}
         </div>
       </div>
 

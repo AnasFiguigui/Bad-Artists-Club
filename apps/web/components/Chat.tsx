@@ -109,6 +109,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(function Chat({ isDrawer, 
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyPress}
               placeholder="Type your guess..."
+              maxLength={200}
               className="flex-1 px-2 py-1.5 bg-gray-800 text-white text-sm rounded border border-gray-700 focus:outline-none"
               style={{ '--focus-color': themeColor || '#6366f1' } as React.CSSProperties}
               onFocus={(e) => e.currentTarget.style.borderColor = themeColor || '#6366f1'}

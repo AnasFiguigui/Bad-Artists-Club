@@ -59,6 +59,14 @@ export const getSocket = (): Socket => {
   return socket
 }
 
+/**
+ * Tell the server we are leaving whatever room this socket is in. The socket
+ * is shared by every page, so navigating away does not leave a room by itself.
+ */
+export const leaveCurrentRoom = (): void => {
+  if (socket?.connected) socket.emit('leave-room')
+}
+
 export const closeSocket = (): void => {
   if (socket) {
     socket.disconnect()

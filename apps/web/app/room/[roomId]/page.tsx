@@ -3,21 +3,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import { initSocket, waitForSocketConnection } from '@/lib/socket'
-import { gameStore } from '@/lib/store'
+import { gameStore, ROOM_ID_PATTERN } from '@/lib/store'
+import { copyText } from '@/lib/clipboard'
 import { Room, Player } from '@/lib/types'
 import LiquidEther from '@/components/LiquidEther'
 import { BackgroundDoodles } from '@/components/BackgroundDoodles'
 
-const MAX_PLAYERS = 20
-
-function PlayerList({ players, socketId, isHost, onKick }: Readonly<{
+function PlayerList({ players, maxPlayers, socketId, isHost, onKick }: Readonly<{
   players: Player[]
+  maxPlayers: number
   socketId?: string
   isHost: boolean
   onKick: (player: Player) => void
 }>) {
   // Keys derive from the slot number (a stable value), not the map index
-  const emptySlots = Array.from({ length: Math.max(0, MAX_PLAYERS - players.length) }, (_, i) => players.length + i)
+  const emptySlots = Array.from({ length: Math.max(0, maxPlayers - players.length) }, (_, i) => players.length + i)
   return (
     <div className="space-y-2.5">
       {players.map((player) => (
@@ -198,7 +198,7 @@ function SettingsForm({ room, onApply }: Readonly<{ room: Room; onApply: (settin
 export default function RoomPage() {
   const router = useRouter()
   const params = useParams()
-  const roomId = params.roomId as string
+  const roomId = String(params.roomId ?? '').toLowerCase()
   const { username } = gameStore()
   const hasHydrated = gameStore((s) => s.hasHydrated)
   const hasJoined = useRef(false)
@@ -222,7 +222,7 @@ export default function RoomPage() {
 
   const handleJoinResponse = useCallback((
     sock: ReturnType<typeof initSocket>,
-    response: { success: boolean; room?: Room; error?: string },
+    response: { success: boolean; room?: Room | null; playerToken?: string; error?: string },
     joinTimeout: NodeJS.Timeout | undefined,
   ) => {
     console.log('[Room] join-room callback:', response.success)
@@ -230,6 +230,8 @@ export default function RoomPage() {
 
     if (response.success && response.room) {
       gameStore.setState({ roomId, room: response.room })
+      // Keep the seat token so a refresh or reconnect can reclaim this seat
+      if (response.playerToken) gameStore.setState({ playerToken: response.playerToken })
       const currentPlayer = response.room.players.find((p) => p.id === sock.id)
       if (currentPlayer) gameStore.setState({ currentPlayer })
 
@@ -250,6 +252,11 @@ export default function RoomPage() {
   useEffect(() => {
     // Wait for the persisted session before treating a missing name as "no name"
     if (!hasHydrated) return
+    if (!ROOM_ID_PATTERN.test(roomId)) {
+      alert('This invite link is not valid.')
+      router.push('/')
+      return
+    }
     if (!username) {
       router.push(`/?roomId=${roomId}`)
       return
@@ -260,6 +267,36 @@ export default function RoomPage() {
     console.log(`[Room] Mounting room page for ${roomId} as ${username}`)
 
     let joinTimeout: NodeJS.Timeout | undefined
+
+    // Take our seat. With a token for this room (page refresh, reconnect) we
+    // ask for the seat we already had; otherwise, or if that fails, we join new.
+    const enterRoom = () => {
+      const join = () => {
+        sock.emit('join-room', { roomId, username }, (response: { success: boolean; room?: Room; playerToken?: string; error?: string }) => {
+          handleJoinResponse(sock, response, joinTimeout)
+        })
+      }
+      const saved = gameStore.getState()
+      if (saved.playerToken && saved.roomId === roomId) {
+        sock.emit('rejoin-room', { roomId, username, token: saved.playerToken }, (response: { success: boolean; room: Room | null; playerToken?: string }) => {
+          if (response.success && response.room) handleJoinResponse(sock, response, joinTimeout)
+          else join()
+        })
+      } else {
+        join()
+      }
+    }
+
+    // After a dropped connection the socket has a new ID and is out of the room
+    let initialConnect = !sock.connected
+    const onConnect = () => {
+      if (initialConnect) {
+        initialConnect = false
+        return
+      }
+      if (hasJoined.current) enterRoom()
+    }
+    sock.on('connect', onConnect)
 
     // ALWAYS set up event listeners (must survive React strict mode remount)
     sock.on('player-joined', (updatedRoom: Room) => {
@@ -285,7 +322,14 @@ export default function RoomPage() {
     })
 
     sock.on('kicked', () => {
+      gameStore.getState().clearSession()
       alert('You have been kicked from the room.')
+      router.push('/')
+    })
+
+    sock.on('session-replaced', () => {
+      gameStore.getState().clearSession()
+      alert('This room was opened in another tab or window, so this one was disconnected from it.')
       router.push('/')
     })
 
@@ -302,11 +346,8 @@ export default function RoomPage() {
       const emitJoin = async () => {
         try {
           await waitForSocketConnection(sock, 5000)
-          console.log('[Room] Socket ready, emitting join-room')
-
-          sock.emit('join-room', { roomId, username }, (response: { success: boolean; room?: Room; error?: string }) => {
-            handleJoinResponse(sock, response, joinTimeout)
-          })
+          console.log('[Room] Socket ready, entering room')
+          enterRoom()
         } catch (error) {
           console.error('[Room] Socket connection failed:', error)
           if (joinTimeout) clearTimeout(joinTimeout)
@@ -332,9 +373,11 @@ export default function RoomPage() {
       sock.off('host-changed')
       sock.off('settings-updated')
       sock.off('kicked')
+      sock.off('session-replaced')
       sock.off('game-started')
+      sock.off('connect', onConnect)
     }
-  }, [hasHydrated, username, roomId, router])
+  }, [hasHydrated, username, roomId, router]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleReady = () => {
     if (!socket) return
@@ -343,15 +386,15 @@ export default function RoomPage() {
     })
   }
 
-  const handleCopyRoomId = () => {
-    navigator.clipboard.writeText(roomId)
+  const handleCopyRoomId = async () => {
+    if (!(await copyText(roomId))) return
     setRoomIdCopied(true)
     setTimeout(() => setRoomIdCopied(false), 2000)
   }
 
-  const handleCopyLink = () => {
+  const handleCopyLink = async () => {
     const link = `${globalThis.location.origin}/room/${roomId}`
-    navigator.clipboard.writeText(link)
+    if (!(await copyText(link))) return
     setLinkCopied(true)
     setTimeout(() => setLinkCopied(false), 2000)
   }
@@ -419,7 +462,7 @@ export default function RoomPage() {
 
   // Shared: Player list with placeholders
   const playerListJsx = (
-    <PlayerList players={room.players} socketId={socket?.id} isHost={isHost} onKick={handleKickPlayer} />
+    <PlayerList players={room.players} maxPlayers={room.maxPlayers || 20} socketId={socket?.id} isHost={isHost} onKick={handleKickPlayer} />
   )
 
   // Shared: Invite card

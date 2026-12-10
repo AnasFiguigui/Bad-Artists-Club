@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import { initSocket, waitForSocketConnection } from '@/lib/socket'
 import { gameStore } from '@/lib/store'
@@ -24,13 +24,17 @@ const THEME_IMAGE_FOLDERS: Record<string, string> = {
 }
 
 /** Build the reference image URL for a given theme + answer */
-function getReferenceImageUrl(theme: string, answer: string, sourceTheme?: string): string | null {
+function getReferenceImageUrl(theme: string, answer: string, sourceTheme?: string, serverPath?: string): string | null {
+  const baseUrl = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001').replace(/\/$/, '')
+
+  // The server knows which file actually exists and sends its exact path.
+  // The name-based guess below is only a fallback for older servers.
+  if (serverPath?.startsWith('/images/') && !serverPath.includes('..')) return `${baseUrl}${serverPath}`
+
   // crossverse: use the source theme's folder
   const effectiveTheme = theme === 'crossverse' ? (sourceTheme || '') : theme
   const folder = THEME_IMAGE_FOLDERS[effectiveTheme]
   if (!folder) return null
-
-  const baseUrl = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 
   // game-titles uses lowercase + underscores: "Resident Evil" → "resident_evil"
   if (effectiveTheme === 'game-titles') {
@@ -121,6 +125,9 @@ function applyRoomUpdate(ctx: GameSocketCtx, updatedRoom: Room): void {
     answer: updatedRoom.answer ?? prev?.answer,
     drawer: updatedRoom.drawer ?? prev?.drawer,
     hint: updatedRoom.hint ?? prev?.hint,
+    // only the drawer is ever sent this; roster broadcasts omit it
+    sourceTheme: updatedRoom.sourceTheme ?? prev?.sourceTheme,
+    referenceImage: updatedRoom.referenceImage ?? prev?.referenceImage,
   }))
 }
 
@@ -133,6 +140,7 @@ function handleRoundStart(sock: Sock, ctx: GameSocketCtx, updatedRoom: Room & { 
   ctx.setRoundAnswer(null)
   ctx.setCooldown(0)
   ctx.setIsChoosingWord(!!updatedRoom.customChoosing)
+  ctx.setTimeRemaining(updatedRoom.customChoosing ? 45 : updatedRoom.drawTime)
   ctx.setCustomWordInput('')
   ctx.setLikes(0)
   ctx.setDislikes(0)
@@ -182,6 +190,12 @@ function handleGuessCorrect(ctx: GameSocketCtx, updatedRoom: Room & { _guesserId
 function handleGameEnded(ctx: GameSocketCtx, endedRoom: Room): void {
   ctx.setGameEnded(true)
   ctx.setRoom(endedRoom)
+  ctx.setIsChoosingWord(false)
+  ctx.setCooldown(0)
+  if (ctx.cooldownIntervalRef.current) {
+    clearInterval(ctx.cooldownIntervalRef.current)
+    ctx.cooldownIntervalRef.current = null
+  }
   ctx.setRoundAnswer(null)
   ctx.setTimeRemaining(0)
   ctx.setShowRecap(false)
@@ -212,6 +226,7 @@ function handleGameRestarted(ctx: GameSocketCtx, updatedRoom: Room): void {
   ctx.setRoom(updatedRoom)
   ctx.setGameEnded(false)
   ctx.setIsDrawer(false)
+  ctx.setIsChoosingWord(false)
   ctx.setMessages([])
   ctx.setRoundAnswer(null)
   ctx.setCooldown(0)
@@ -236,6 +251,7 @@ function wireRoundEvents(sock: Sock, ctx: GameSocketCtx): void {
   })
   sock.on('round-ended', (data: RecapData) => {
     console.log('[Game] round-ended, answer was:', data.answer)
+    ctx.setIsChoosingWord(false)
     ctx.setRoundAnswer(data.answer)
     ctx.setRecapData({
       answer: data.answer,
@@ -246,7 +262,8 @@ function wireRoundEvents(sock: Sock, ctx: GameSocketCtx): void {
     })
     ctx.setShowRecap(true)
   })
-  sock.on('timer-update', ({ timeRemaining: t }: { timeRemaining: number }) => {
+  sock.on('timer-update', ({ timeRemaining }: { timeRemaining: number }) => {
+    const t = Math.max(0, Number(timeRemaining) || 0)
     ctx.setTimeRemaining(t)
     if (t <= 10 && t > 0 && !ctx.mutedRef.current) playTimerTick()
   })
@@ -273,7 +290,13 @@ function wireRoomEvents(sock: Sock, ctx: GameSocketCtx): void {
   })
   sock.on('chat-message', (message: ChatMessageType) => ctx.setMessages((prev) => [...prev, message]))
   sock.on('kicked', () => {
+    gameStore.getState().clearSession()
     alert('You have been kicked from the room.')
+    ctx.push('/')
+  })
+  sock.on('session-replaced', () => {
+    gameStore.getState().clearSession()
+    alert('This game was opened in another tab or window, so this one was disconnected from it.')
     ctx.push('/')
   })
   sock.on('host-changed', ({ newHostId, newHostUsername }: { newHostId: string; newHostUsername: string }) => {
@@ -303,22 +326,33 @@ const GAME_SOCKET_EVENTS = [
   'guess-correct', 'game-ended', 'turn-cooldown', 'game-restarted',
   'canvas-cleared', 'undo', 'reroll', 'hint-update', 'kicked',
   'host-changed', 'settings-updated', 'reaction-update', 'spectator-update',
+  'session-replaced',
 ] as const
 
-/** Apply room state received from request-game-state (mount race recovery) */
-function applyGameState(sock: Sock, ctx: GameSocketCtx, response: { success: boolean; room: GameRoom | null }): void {
-  if (!response.success || !response.room || ctx.load.done) return
-  console.log('[Game] Got game state from request-game-state')
-  const { canvasStrokes, ...roomData } = response.room
+/** Bring the whole page in line with a full room snapshot from the server */
+function applySnapshot(sock: Sock, ctx: GameSocketCtx, snapshot: GameRoom, clearCanvasFirst: boolean): void {
+  const { canvasStrokes, ...roomData } = snapshot
   ctx.setRoom(roomData)
   gameStore.setState({ room: roomData })
   ctx.setIsDrawer(roomData.drawer === sock.id)
-  if (roomData.state === 'results') ctx.setGameEnded(true)
+  ctx.setGameEnded(roomData.state === 'results')
+  ctx.setIsSpectator(!!roomData.players.find((p) => p.id === sock.id)?.isSpectator)
+  ctx.setTimeRemaining(roomData.state === 'playing' ? Math.max(0, roomData.timer) : 0)
+  // Custom theme: a turn that has a drawer but no hint yet is still in word selection
+  ctx.setIsChoosingWord(roomData.state === 'playing' && roomData.theme === 'custom' && !!roomData.drawer && !roomData.hint)
+  if (clearCanvasFirst) ctx.canvasRef.current?.clear()
   if (canvasStrokes && canvasStrokes.length > 0) {
     setTimeout(() => ctx.replayStrokes(canvasStrokes), 100)
   }
   ctx.load.done = true
   ctx.clearLoadTimeout()
+}
+
+/** Apply room state received from request-game-state (mount race recovery) */
+function applyGameState(sock: Sock, ctx: GameSocketCtx, response: { success: boolean; room: GameRoom | null }): void {
+  if (!response.success || !response.room || ctx.load.done) return
+  console.log('[Game] Got game state from request-game-state')
+  applySnapshot(sock, ctx, response.room, false)
 }
 
 async function requestInitialState(sock: Sock, ctx: GameSocketCtx, username: string): Promise<void> {
@@ -341,22 +375,17 @@ async function requestInitialState(sock: Sock, ctx: GameSocketCtx, username: str
 /** Rejoin the room after a socket reconnection (new socket ID) */
 function handleReconnect(sock: Sock, ctx: GameSocketCtx, username: string): void {
   console.log('[Game] Socket reconnected, rejoining room...')
-  sock.emit('rejoin-room', { roomId: ctx.roomId, username }, (response: { success: boolean; room: GameRoom | null }) => {
+  // The seat token proves this is our seat, so the server gives it back
+  // (score and all) instead of seating us as a brand-new player
+  const token = gameStore.getState().playerToken
+  sock.emit('rejoin-room', { roomId: ctx.roomId, username, token }, (response: { success: boolean; room: GameRoom | null; playerToken?: string }) => {
     if (response.success && response.room) {
       console.log('[Game] Rejoined room successfully')
-      const { canvasStrokes, ...roomData } = response.room
-      ctx.setRoom(roomData)
-      gameStore.setState({ room: roomData })
-      ctx.setIsDrawer(roomData.drawer === sock.id)
-      if (roomData.state === 'results') ctx.setGameEnded(true)
-      if (canvasStrokes && canvasStrokes.length > 0) {
-        ctx.canvasRef.current?.clear()
-        setTimeout(() => ctx.replayStrokes(canvasStrokes), 100)
-      }
-      ctx.load.done = true
-      ctx.clearLoadTimeout()
+      if (response.playerToken) gameStore.setState({ playerToken: response.playerToken })
+      applySnapshot(sock, ctx, response.room, true)
     } else {
       console.warn('[Game] Failed to rejoin room, redirecting to home')
+      gameStore.getState().clearSession()
       alert('Connection to the room was lost and it no longer exists.')
       ctx.push('/')
     }
@@ -692,9 +721,9 @@ export default function GamePage() {
 
   const handleSendMessage = (message: string) => {
     if (socket) {
-      socket.emit('chat-message', { roomId, message }, (response: { success: boolean }) => {
-        if (!response.success && isDrawer) {
-          setNotification('You are the drawer and cannot chat')
+      socket.emit('chat-message', { roomId, message }, (response: { success: boolean; error?: string }) => {
+        if (!response.success) {
+          setNotification(response.error || 'Message not sent')
           setTimeout(() => setNotification(null), 2000)
         }
       })
@@ -735,7 +764,6 @@ export default function GamePage() {
 
   const handleCanvasWheel = useCallback((e: React.WheelEvent) => {
     if (!canDraw) return
-    e.preventDefault()
     setCurrentBrushSize((prev) => {
       const idx = BRUSH_SIZES.indexOf(prev as typeof BRUSH_SIZES[number])
       const currentIdx = idx === -1 ? 1 : idx // default to size 5 (index 1)
@@ -751,8 +779,13 @@ export default function GamePage() {
   // Keyboard shortcuts: Ctrl+Z undo, B brush, F fill, E eraser, Del clear
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl+Z for undo (works even when input focused)
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
+      const targetTag = (e.target as HTMLElement)?.tagName
+      const isTyping = targetTag === 'INPUT' || targetTag === 'TEXTAREA'
+
+      // Ctrl+Z undoes the last stroke — unless the player is typing, where it
+      // must stay the text field's own undo
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (isTyping) return
         e.preventDefault()
         if (canDraw) handleUndo()
         return
@@ -764,9 +797,8 @@ export default function GamePage() {
         return
       }
 
-      // Skip tool shortcuts if typing in an input/textarea
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      // Skip tool shortcuts if typing in an input/textarea, or with a modifier held
+      if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return
       if (!canDraw) return
 
       switch (e.key.toLowerCase()) {
@@ -804,9 +836,9 @@ export default function GamePage() {
     }
     
     if (socket && roomId) {
-      socket.emit('reroll', { roomId }, (response: { success: boolean; answer?: string; hint?: string; error?: string; sourceTheme?: string }) => {
+      socket.emit('reroll', { roomId }, (response: { success: boolean; answer?: string; hint?: string; error?: string; sourceTheme?: string; referenceImage?: string }) => {
         if (response.success && response.answer && response.hint) {
-          setRoom((prev) => prev ? { ...prev, answer: response.answer, hint: response.hint, sourceTheme: response.sourceTheme } : prev)
+          setRoom((prev) => prev ? { ...prev, answer: response.answer, hint: response.hint, sourceTheme: response.sourceTheme, referenceImage: response.referenceImage } : prev)
           setRerollsRemaining((prev) => Math.max(0, prev - 1))
           canvasRef.current?.clear()
           socket.emit('clear-canvas', { roomId })
@@ -893,6 +925,18 @@ export default function GamePage() {
     }
   }
 
+  const confetti = useMemo(() => {
+    if (!showCelebration) return []
+    const colors = ['#fbbf24', '#ef4444', '#22c55e', '#3b82f6', '#a855f7', '#ec4899']
+    return Array.from({ length: 20 }, (_, i) => ({
+      id: i,
+      left: `${10 + rand01() * 80}%`,
+      color: colors[i % colors.length],
+      duration: `${2 + rand01() * 2}s`,
+      delay: `${rand01() * 0.5}s`,
+    }))
+  }, [showCelebration])
+
   if (!room) {
     return (
       <div className="h-screen bg-[#060010] flex items-center justify-center">
@@ -903,6 +947,11 @@ export default function GamePage() {
 
   const isHost = room.host === socket?.id
   const playerCount = room.players.length
+  // Spectators and disconnected players do not take turns
+  const activeCount = room.players.filter((p) => !p.isSpectator && !p.disconnected).length
+  const turnsThisRound = room.turnsThisRound || activeCount || 1
+  const turnNumber = Math.min(room.turnNumber || 1, turnsThisRound)
+  const referenceUrl = room.answer ? getReferenceImageUrl(room.theme, room.answer, room.sourceTheme, room.referenceImage) : null
   const themeConfig = getThemeConfig(room.theme)
   const themeColors = themeConfig.colors
   const isManga = room.theme === 'anime'
@@ -996,7 +1045,7 @@ export default function GamePage() {
             </div>
             <div className="flex items-center justify-between text-xs mt-1">
               <span className="text-gray-400">Turn</span>
-              <span className="text-white font-bold">{((room.turnIndex ?? 0) % playerCount) + 1}/{playerCount}</span>
+              <span className="text-white font-bold">{turnNumber}/{turnsThisRound}</span>
             </div>
             <div className="mt-2 w-full bg-gray-800 rounded-full h-1.5">
               <div
@@ -1036,22 +1085,21 @@ export default function GamePage() {
               {/* Reference image (hidden for custom theme) */}
               {showReference && room.theme !== 'custom' && (
                 <div className="w-full bg-gray-800 border border-gray-700/50 rounded-lg flex items-center justify-center overflow-hidden" style={{ aspectRatio: room.theme === 'crossverse' && room.sourceTheme ? getThemeConfig(room.sourceTheme).referenceAspectRatio : themeConfig.referenceAspectRatio }}>
-                  {(() => {
-                    const imgUrl = room.answer ? getReferenceImageUrl(room.theme, room.answer, room.sourceTheme) : null
-                    return imgUrl ? (
-                      <img
-                        src={imgUrl}
-                        alt="Reference"
-                        loading="lazy"
-                        className={`w-full h-full object-contain${room.theme === 'anime' || room.sourceTheme === 'anime' ? ' manga-img' : ''}`}
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none'
-                          e.currentTarget.nextElementSibling?.classList.remove('hidden')
-                        }}
-                      />
-                    ) : null
-                  })()}
-                  <div className={`text-center text-gray-500 p-2 ${room.answer && getReferenceImageUrl(room.theme, room.answer, room.sourceTheme) ? 'hidden' : ''}`}>
+                  {/* Keyed by URL: a new word gets fresh elements, so one image
+                      that failed to load cannot keep the next one hidden */}
+                  {referenceUrl && (
+                    <img
+                      key={referenceUrl}
+                      src={referenceUrl}
+                      alt="Reference"
+                      className={`w-full h-full object-contain${room.theme === 'anime' || room.sourceTheme === 'anime' ? ' manga-img' : ''}`}
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none'
+                        e.currentTarget.nextElementSibling?.classList.remove('hidden')
+                      }}
+                    />
+                  )}
+                  <div key={`placeholder-${referenceUrl}`} className={`text-center text-gray-500 p-2 ${referenceUrl ? 'hidden' : ''}`}>
                     <svg className="w-6 h-6 mx-auto mb-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909M3.75 21h16.5A2.25 2.25 0 0022.5 18.75V5.25A2.25 2.25 0 0020.25 3H3.75A2.25 2.25 0 001.5 5.25v13.5A2.25 2.25 0 003.75 21z" />
                     </svg>
@@ -1119,7 +1167,7 @@ export default function GamePage() {
           {/* Start Game button for host when game ended */}
           {gameEnded && isHost && (
             <div className="shrink-0 border-t border-gray-700/50 p-2">
-              {playerCount >= 2 ? (
+              {activeCount >= 2 ? (
                 <button
                   type="button"
                   onClick={handleRestartGame}
@@ -1342,8 +1390,8 @@ export default function GamePage() {
       {showRecap && recapData && (
         <div className="fixed inset-0 z-40 flex items-center justify-center pointer-events-none">
           <div className="animate-recap bg-black/70 backdrop-blur-md rounded-2xl px-8 py-6 border border-white/10 text-center max-w-sm">
-            <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">The answer was</p>
-            <p className="text-white font-bold text-2xl mb-3">{recapData.answer}</p>
+            <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">{recapData.answer ? 'The answer was' : 'Turn skipped'}</p>
+            <p className="text-white font-bold text-2xl mb-3">{recapData.answer || '—'}</p>
             {recapData.topGuesser && (
               <p className="text-sm text-gray-300 mb-1">
                 ⚡ First guess: <span className="font-bold" style={{ color: themeColors.primary }}>{recapData.topGuesser}</span>
@@ -1365,16 +1413,16 @@ export default function GamePage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm pointer-events-none">
           <div className="animate-celebration text-center">
             {/* Confetti pieces */}
-            {Array.from({ length: 20 }).map((_, i) => (
+            {confetti.map((piece) => (
               <div
-                key={i}
+                key={piece.id}
                 className="confetti-piece"
                 style={{
-                  left: `${10 + rand01() * 80}%`,
+                  left: piece.left,
                   top: '-10px',
-                  backgroundColor: ['#fbbf24', '#ef4444', '#22c55e', '#3b82f6', '#a855f7', '#ec4899'][i % 6],
-                  '--fall-duration': `${2 + rand01() * 2}s`,
-                  '--fall-delay': `${rand01() * 0.5}s`,
+                  backgroundColor: piece.color,
+                  '--fall-duration': piece.duration,
+                  '--fall-delay': piece.delay,
                 } as React.CSSProperties}
               />
             ))}
